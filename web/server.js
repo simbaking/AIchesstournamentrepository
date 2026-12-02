@@ -1,10 +1,9 @@
 require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 const { MongoClient } = require('mongodb');
+const AccountStore = require('./lib/AccountStore');
 
 let dbClient;
 let db;
-let usersCollection;
-let sessionsCollection;
 let tournamentStateCollection;
 let issuesCollection;
 const mongoUri = process.env.MONGODB_URI;
@@ -18,8 +17,6 @@ async function connectDB() {
         dbClient = new MongoClient(mongoUri);
         await dbClient.connect();
         db = dbClient.db('chessDB');
-        usersCollection = db.collection('users');
-        sessionsCollection = db.collection('sessions');
         tournamentStateCollection = db.collection('tournament_state');
         issuesCollection = db.collection('issues');
         console.log('[DB] Connected to MongoDB');
@@ -177,6 +174,26 @@ app.use(express.static(path.join(__dirname, 'public'), {
 
 // Global tournament instance
 const tournament = new Tournament();
+
+const accountStore = new AccountStore({
+    usersFilePath: path.join(__dirname, 'users.json'),
+    sessionsFilePath: path.join(__dirname, 'sessions.json')
+});
+
+tournament.onGameResultRecorded = async (humanResults) => {
+    for (const hr of humanResults) {
+        const updated = await accountStore.recordGameOutcome(hr.name, {
+            eloChange: hr.eloChange,
+            outcome: hr.outcome
+        });
+        if (updated) {
+            const tp = tournament.getPlayerByName(hr.name);
+            if (tp && !tp.isComputerPlayer()) {
+                tp.setElo(updated.elo);
+            }
+        }
+    }
+};
 
 // Active games storage
 const activeGames = new Map();
@@ -358,25 +375,10 @@ function saveState() {
             gameOffers: gameOffers
         };
         if (typeof tournamentStateCollection !== 'undefined' && tournamentStateCollection) {
-            tournamentStateCollection.updateOne({ _id: 'stateData' }, { $set: { data: state } }, { upsert: true }).catch(err => console.error('[DB] Failed to save state', err));
+            tournamentStateCollection.updateOne({ _id: 'stateData_tat' }, { $set: { data: state } }, { upsert: true }).catch(err => console.error('[DB] Failed to save state', err));
         } else {
             fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
         }
-
-        // Persist Elos of human players back to users.json
-        let usersChanged = false;
-        tournament.getPlayers().forEach(p => {
-            if (!p.isComputerPlayer()) {
-                const username = Object.keys(users).find(u => u.toLowerCase() === p.getName().toLowerCase());
-                if (username) {
-                    if (users[username].elo !== p.getElo()) {
-                        users[username].elo = p.getElo();
-                        usersChanged = true;
-                    }
-                }
-            }
-        });
-        if (usersChanged) saveUsers();
     } catch (err) {
         console.error('Failed to save state:', err);
     }
@@ -384,16 +386,17 @@ function saveState() {
 
 async function loadState() {
     try {
-    let data;
-    if (typeof tournamentStateCollection !== 'undefined' && tournamentStateCollection) {
-        const doc = await tournamentStateCollection.findOne({ _id: 'stateData' });
-        if (doc) data = doc.data;
-    }
-    if (!data && fs.existsSync(STATE_FILE)) {
-        data = JSON.parse(fs.readFileSync(STATE_FILE));
-    }
-    if (!data) return;
-    console.log('[STATE_LOAD] Loading tournament state...');
+        let data;
+        if (typeof tournamentStateCollection !== 'undefined' && tournamentStateCollection) {
+            let doc = await tournamentStateCollection.findOne({ _id: 'stateData_tat' });
+            if (!doc) doc = await tournamentStateCollection.findOne({ _id: 'stateData' });
+            if (doc && doc.data) data = doc.data;
+        }
+        if (!data && fs.existsSync(STATE_FILE)) {
+            data = JSON.parse(fs.readFileSync(STATE_FILE));
+        }
+        if (!data) return;
+        console.log('[STATE_LOAD] Loading tournament state...');
 
         // Verbose logging for debugging timer issues
         const savedTimestamp = data.timestamp;
@@ -424,8 +427,20 @@ async function loadState() {
         tournament.isRunning = restoredTournament.isRunning;
         tournament.startTime = restoredTournament.startTime;
         tournament.durationLimit = restoredTournament.durationLimit;
+        tournament.gamesCompleted = restoredTournament.gamesCompleted || 0;
+        tournament.resultsRecorded = Boolean(restoredTournament.resultsRecorded);
         tournament.allowVariants = restoredTournament.allowVariants;
         tournament.allowedVariants = restoredTournament.allowedVariants;
+
+        // Sync restored human players' Elos with shared permanent AccountStore
+        for (const p of tournament.players) {
+            if (!p.isComputerPlayer()) {
+                const acc = await accountStore.getUserByUsername(p.getName());
+                if (acc && typeof acc.elo === 'number') {
+                    p.setElo(acc.elo);
+                }
+            }
+        }
 
         // Restore Offers
         gameOffers = data.gameOffers || [];
@@ -514,20 +529,34 @@ async function loadState() {
 // Load state on startup
 // loadState();
 
-function recordTournamentResults() {
-    const sortedPlayers = tournament.getPlayers().sort((a, b) => b.getElo() - a.getElo());
-    let usersChanged = false;
-    sortedPlayers.forEach((p, index) => {
-        if (!p.isComputerPlayer()) {
-            const username = Object.keys(users).find(u => u.toLowerCase() === p.getName().toLowerCase());
-            if (username) {
-                users[username].totalTournaments = (users[username].totalTournaments || 0) + 1;
-                users[username].totalPosition = (users[username].totalPosition || 0) + (index + 1);
-                usersChanged = true;
-            }
-        }
+async function recordTournamentResults() {
+    if (tournament.resultsRecorded) return;
+    const players = tournament.getPlayers();
+    if (players.length < 2) return;
+
+    const anyScore = players.some(p => (p.getScore() || 0) > 0);
+    if (!tournament.gamesCompleted && !anyScore) {
+        console.log('[TOURNAMENT_RESULTS] Skipping permanent stats: no games or scores recorded.');
+        tournament.resultsRecorded = true;
+        return;
+    }
+    tournament.resultsRecorded = true;
+
+    const sortedPlayers = [...players].sort((a, b) => {
+        const scoreDiff = (b.getScore() || 0) - (a.getScore() || 0);
+        if (scoreDiff !== 0) return scoreDiff;
+        return (b.getElo() || 0) - (a.getElo() || 0);
     });
-    if (usersChanged) saveUsers();
+
+    const durationMs = Number(tournament.durationLimit) > 0 ? Number(tournament.durationLimit) : 0;
+
+    for (let index = 0; index < sortedPlayers.length; index++) {
+        const p = sortedPlayers[index];
+        if (!p.isComputerPlayer()) {
+            const position = index + 1;
+            await accountStore.recordTournamentFinish(p.getName(), { position, durationMs });
+        }
+    }
 }
 
 function restartMonitorsOnLoad() {
@@ -569,8 +598,11 @@ if (tournament.checkIsRunning()) {
                 // Clear all games immediately when tournament ends
                 activeGames.clear();
                 console.log('All active games cleared.');
-                recordTournamentResults();
             }
+
+            tournament.getPlayers().forEach(p => p.setBusy(false));
+            recordTournamentResults().catch(err => console.error('[TOURNAMENT_RESULTS] Error:', err));
+            saveState();
 
             clearInterval(tournamentMonitorInterval);
             tournamentMonitorInterval = null;
@@ -753,222 +785,141 @@ process.on('SIGTERM', () => { console.log('Saving state...'); saveState(); proce
 
 
 // ================= User Authentication & Management =================
-const crypto = require('crypto');
-const USERS_FILE = path.join(__dirname, 'users.json');
-let users = {};
-let activeSessions = {}; // token -> username
 
-// Load users
-async function loadUsers() {
-    try {
-        if (typeof usersCollection !== 'undefined' && usersCollection) {
-            const usersDoc = await usersCollection.findOne({ _id: 'usersData' });
-            if (usersDoc && usersDoc.data) users = usersDoc.data;
-            const sessionsDoc = await sessionsCollection.findOne({ _id: 'sessionsData' });
-            if (sessionsDoc && sessionsDoc.data) activeSessions = sessionsDoc.data;
-            
-            let changed = false;
-            const now = Date.now();
-            for (const username in users) {
-                if (now - (users[username].lastLogin || 0) > 90 * 24 * 60 * 60 * 1000) {
-                    delete users[username];
-                    changed = true;
-                }
-            }
-            if (changed) {
-                if (typeof saveUsers === 'function') saveUsers();
-            }
-            return;
-        }
-        if (fs.existsSync(USERS_FILE)) {
-            const data = fs.readFileSync(USERS_FILE, 'utf8');
-            users = JSON.parse(data);
-            
-            // Clean up old accounts (not logged in for 90 days)
-            let changed = false;
-            const now = Date.now();
-            const NINETY_DAYS = 90 * 24 * 60 * 60 * 1000;
-            
-            for (const username in users) {
-                const user = users[username];
-                if (now - (user.lastLogin || 0) > NINETY_DAYS) {
-                    delete users[username];
-                    changed = true;
-                }
-            }
-            if (changed) saveUsers();
-        }
-        if (fs.existsSync(path.join(__dirname, 'sessions.json'))) {
-            const data = fs.readFileSync(path.join(__dirname, 'sessions.json'), 'utf8');
-            activeSessions = JSON.parse(data);
-        }
-    } catch (err) {
-        console.error('Error loading users:', err);
+app.post('/api/signup', async (req, res) => {
+    const { username, password, browserId } = req.body || {};
+    const result = await accountStore.signup(username, password);
+    if (!result.success) {
+        return res.status(400).json({ error: result.error });
     }
-}
-function saveUsers() {
-    try {
-        if (typeof usersCollection !== 'undefined' && usersCollection) {
-            usersCollection.updateOne({ _id: 'usersData' }, { $set: { data: users } }, { upsert: true }).catch(err => console.error(err));
-        } else {
-            fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2));
+    if (browserId) {
+        const existingPlayer = tournament.getPlayerByBrowserId(browserId);
+        if (existingPlayer && !existingPlayer.isComputerPlayer() && !existingPlayer.isBusy()) {
+            tournament.players = tournament.players.filter(p => p !== existingPlayer);
         }
-        if (typeof sessionsCollection !== 'undefined' && sessionsCollection) {
-            sessionsCollection.updateOne({ _id: 'sessionsData' }, { $set: { data: activeSessions } }, { upsert: true }).catch(err => console.error(err));
-        } else {
-            fs.writeFileSync(path.join(__dirname, 'sessions.json'), JSON.stringify(activeSessions, null, 2));
-        }
-    } catch (err) {
-        console.error('Error saving users:', err);
     }
-}
-// loadUsers();
-
-app.post('/api/signup', (req, res) => {
-    const { username, password } = req.body;
-    if (!username || !password || username.trim() === '') {
-        return res.status(400).json({ error: 'Username and password required' });
-    }
-    const lowerUser = username.trim().toLowerCase();
-    
-    // Case-insensitive username check
-    const existing = Object.keys(users).find(u => u.toLowerCase() === lowerUser);
-    if (existing) {
-        return res.status(400).json({ error: 'Username already taken' });
-    }
-    
-    const passwordHash = crypto.createHash('sha256').update(password).digest('hex');
-    const actualUsername = username.trim();
-    users[actualUsername] = {
-        passwordHash,
-        elo: 400,
-        lastLogin: Date.now()
-    };
-    
-    // Auto-login
-    const token = crypto.randomBytes(32).toString('hex');
-    activeSessions[token] = actualUsername;
-    saveUsers();
-    
-    res.json({ success: true, token, username: actualUsername, elo: 400 });
+    res.json(result);
 });
 
-app.post('/api/login', (req, res) => {
-    const { username, password } = req.body;
-    if (!username || !password) return res.status(400).json({ error: 'Missing credentials' });
-    
-    const lowerUser = username.trim().toLowerCase();
-    const actualUsername = Object.keys(users).find(u => u.toLowerCase() === lowerUser);
-    
-    if (!actualUsername) return res.status(401).json({ error: 'Invalid username or password' });
-    
-    const user = users[actualUsername];
-    const hash = crypto.createHash('sha256').update(password).digest('hex');
-    
-    if (user.passwordHash !== hash) {
-        return res.status(401).json({ error: 'Invalid username or password' });
+app.post('/api/login', async (req, res) => {
+    const { username, password, browserId } = req.body || {};
+    const result = await accountStore.login(username, password);
+    if (!result.success) {
+        return res.status(result.status || 401).json({ error: result.error });
     }
-    
-    user.lastLogin = Date.now();
-    
-    const token = crypto.randomBytes(32).toString('hex');
-    activeSessions[token] = actualUsername;
-    saveUsers();
-    
-    res.json({ success: true, token, username: actualUsername, elo: user.elo });
+    if (browserId) {
+        const existingPlayer = tournament.getPlayerByBrowserId(browserId);
+        if (existingPlayer && !existingPlayer.isComputerPlayer() && !existingPlayer.isBusy() && existingPlayer.getName().toLowerCase() !== result.username.toLowerCase()) {
+            tournament.players = tournament.players.filter(p => p !== existingPlayer);
+            console.log(`[LOGIN] Removed previous player ${existingPlayer.getName()} for browserId ${browserId}`);
+        }
+    }
+    res.json(result);
 });
 
-app.post('/api/logout', (req, res) => {
+app.post('/api/logout', async (req, res) => {
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
         const token = authHeader.split(' ')[1];
-        const username = activeSessions[token];
+        const username = await accountStore.logout(token);
         if (username) {
             tournament.unregisterPlayer(username);
-            gameOffers = gameOffers.filter(o => o.player !== username);
+            gameOffers = gameOffers.filter(o => (o.player || '').toLowerCase() !== username.toLowerCase());
             console.log(`[LOGOUT] Unregistered player ${username} from tournament and removed their game offers`);
         }
-        delete activeSessions[token];
-        saveUsers();
     }
     res.json({ success: true });
 });
 
-app.get('/api/leaderboard', (req, res) => {
-    const leaderboard = Object.keys(users).map(username => {
-        const u = users[username];
-        const avgPos = u.totalTournaments ? (u.totalPosition / u.totalTournaments) : null;
-        return {
-            username,
-            elo: u.elo,
-            avgEndingPosition: avgPos
-        };
-    }).sort((a, b) => b.elo - a.elo);
+app.get('/api/me', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ error: 'Not authenticated' });
+    }
+    const token = authHeader.split(' ')[1];
+    const userDoc = await accountStore.getSessionUser(token);
+    if (!userDoc) {
+        return res.status(401).json({ error: 'Session expired or invalid' });
+    }
+    const stats = AccountStore.formatPublicStats(userDoc);
+    res.json({
+        success: true,
+        username: userDoc.username,
+        elo: userDoc.elo,
+        stats
+    });
+});
+
+app.get('/api/leaderboard', async (req, res) => {
+    const leaderboard = await accountStore.getLeaderboard();
     res.json(leaderboard);
 });
 
 // API Routes
 
 // Register a player
-app.post('/api/register', (req, res) => {
-    let { name, isComputer, level, browserId } = req.body;
+app.post('/api/register', async (req, res) => {
+    let { name, isComputer, level, browserId } = req.body || {};
     const clientIP = req.ip || req.connection.remoteAddress || 'unknown';
     console.log(`Register request: ${name}, isComputer: ${isComputer}, level: ${level}, IP: ${clientIP}`);
 
     let initialElo = null;
+    let sessionUser = null;
 
     if (!isComputer) {
         const authHeader = req.headers.authorization;
-        let authUsername = null;
-        
         if (authHeader && authHeader.startsWith('Bearer ')) {
             const token = authHeader.split(' ')[1];
-            authUsername = activeSessions[token];
+            sessionUser = await accountStore.getSessionUser(token);
+            if (!sessionUser) {
+                return res.status(401).json({ error: 'Session expired or invalid. Please log out and log in again.' });
+            }
         }
-        
-        if (authUsername) {
+
+        if (sessionUser) {
             // Logged in: Ensure they register with their authenticated name
-            if (name && name.toLowerCase() !== authUsername.toLowerCase()) {
+            if (name && name.trim() && name.trim().toLowerCase() !== sessionUser.username.toLowerCase()) {
                 return res.status(400).json({ error: 'You can only register as your logged-in username' });
             }
-            name = authUsername; // Force the exact case of the registered user
-            
-            if (users[name]) {
-                initialElo = users[name].elo;
-            }
+            name = sessionUser.username; // Force exact case of the registered account
+            initialElo = (sessionUser.elo !== null && sessionUser.elo !== undefined) ? sessionUser.elo : 400;
         } else {
             // Not logged in: Guest player
             if (!name || name.trim() === '') {
                 return res.status(400).json({ error: 'Player name is required' });
             }
-            // Block if the name belongs to a registered user
-            const lowerName = name.trim().toLowerCase();
-            const existingUser = Object.keys(users).find(u => u.toLowerCase() === lowerName);
+            name = name.trim();
+            // Block if the name belongs to a registered user (across TAT and TAT 2)
+            const existingUser = await accountStore.getUserByUsername(name);
             if (existingUser) {
                 return res.status(401).json({ error: 'This name belongs to a registered user. Please log in to use it.' });
+            }
+            // Server-side check: One guest human player per browser ID
+            if (browserId) {
+                const existingByBrowserId = tournament.getPlayerByBrowserId(browserId);
+                if (existingByBrowserId && !existingByBrowserId.isComputerPlayer()) {
+                    console.log(`[REGISTER] Rejected: browserId ${browserId} already has human player ${existingByBrowserId.getName()}`);
+                    return res.status(400).json({
+                        error: `This device is already registered as ${existingByBrowserId.getName()}`,
+                        existingPlayer: existingByBrowserId.getName()
+                    });
+                }
             }
         }
     } else {
         if (!name || name.trim() === '') {
             return res.status(400).json({ error: 'Player name is required' });
         }
+        name = name.trim();
     }
 
     const existing = tournament.getPlayerByName(name);
     if (existing) {
-        return res.status(400).json({ error: 'Player already exists' });
-    }
-
-    // Server-side check: One human player per browser ID
-    if (!isComputer && browserId) {
-        const existingByBrowserId = tournament.getPlayerByBrowserId(browserId);
-        if (existingByBrowserId && !existingByBrowserId.isComputerPlayer()) {
-            console.log(`[REGISTER] Rejected: browserId ${browserId} already has human player ${existingByBrowserId.getName()}`);
-            return res.status(400).json({
-                error: `This device is already registered as ${existingByBrowserId.getName()}`,
-                existingPlayer: existingByBrowserId.getName()
-            });
+        if (sessionUser && existing.getName().toLowerCase() === sessionUser.username.toLowerCase()) {
+            if (initialElo !== null) existing.setElo(initialElo);
+            return res.json({ success: true, message: 'Re-synced with existing tournament registration', name: existing.getName() });
         }
+        return res.status(400).json({ error: 'Player already exists' });
     }
 
     if (!isComputer) {
@@ -977,7 +928,7 @@ app.post('/api/register', (req, res) => {
 
     tournament.registerPlayer(name, isComputer || false, level !== undefined ? level : null, browserId || null, clientIP, initialElo);
     console.log(`Player registered: ${name} from IP: ${clientIP}`);
-    res.json({ success: true, message: 'Player registered' });
+    res.json({ success: true, message: 'Player registered', name: name });
 });
 
 // Reset tournament
@@ -1029,6 +980,8 @@ app.post('/api/clear-scores', (req, res) => {
 
     // Stop running tournament but keep players
     tournament.isRunning = false;
+    tournament.gamesCompleted = 0;
+    tournament.resultsRecorded = false;
     activeGames.clear();
 
     if (tournamentMonitorInterval) { clearInterval(tournamentMonitorInterval); tournamentMonitorInterval = null; }
@@ -1113,8 +1066,11 @@ app.post('/api/start', (req, res) => {
                 // Clear all games immediately when tournament ends
                 activeGames.clear();
                 console.log('All active games cleared.');
-                recordTournamentResults();
             }
+
+            tournament.getPlayers().forEach(p => p.setBusy(false));
+            recordTournamentResults().catch(err => console.error('[TOURNAMENT_RESULTS] Error:', err));
+            saveState();
 
             clearInterval(tournamentMonitorInterval);
             tournamentMonitorInterval = null;
@@ -1735,7 +1691,7 @@ function parseTimeControl(input, inputIncrement = 0) {
 // Start server on 0.0.0.0 for LAN access
 async function startServer() {
     if (typeof connectDB === 'function') await connectDB();
-    if (typeof loadUsers === 'function') await loadUsers();
+    await accountStore.init(db);
     if (typeof loadState === 'function') await loadState();
     restartMonitorsOnLoad();
 
