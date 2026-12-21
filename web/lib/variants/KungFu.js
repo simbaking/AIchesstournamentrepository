@@ -56,6 +56,10 @@ class KungFu extends BaseVariant {
     hasCooldowns() {
         return true;
     }
+
+    usesClocks() {
+        return false;
+    }
 }
 
 module.exports = KungFu;

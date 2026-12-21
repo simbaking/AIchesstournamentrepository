@@ -56,6 +56,8 @@ const messageDiv = document.getElementById('message');
 
 let statusInterval = null;
 let currentPlayers = [];
+let latestStatusData = { isRunning: false, remainingTime: 0, startTime: null, durationLimit: 0, players: [], offers: [] };
+let latestActiveGamesCount = 0;
 let wasTournamentRunning = false; // Track tournament state for end detection
 let celebrationShown = false; // Prevent multiple celebrations
 let openedGames = new Set(JSON.parse(sessionStorage.getItem('openedGames') || '[]')); // Track games already auto-opened for this player
@@ -63,7 +65,520 @@ let openedGames = new Set(JSON.parse(sessionStorage.getItem('openedGames') || '[
 // Local Storage Key
 const STORAGE_KEY = 'chess_tournament_player_name';
 const BROWSER_ID_KEY = 'chess_browser_id';
+const TOURNAMENT_SETUP_KEY = 'tat1_saved_tournament_setup';
+const VARIANT_CHECKBOX_IDS = ['freestyle', 'kungfu', 'crazyhouse', 'kingofthehill', 'atomic'];
+const VARIANT_LABELS = {
+    standard: 'Standard',
+    freestyle: 'Chess 960',
+    kungfu: 'Kung Fu',
+    crazyhouse: 'Crazyhouse',
+    kingofthehill: 'King of the Hill',
+    atomic: 'Atomic'
+};
 let myPlayerName = localStorage.getItem(STORAGE_KEY);
+let lastSyncedServerConfigKey = null;
+let userEditedTournamentConfig = false;
+let restoreBannerDismissed = false;
+
+function loadSavedTournamentSetup() {
+    try {
+        const raw = localStorage.getItem(TOURNAMENT_SETUP_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return (parsed && typeof parsed === 'object') ? parsed : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function saveTournamentSetup(partial) {
+    try {
+        const existing = loadSavedTournamentSetup() || {};
+        const merged = Object.assign({}, existing, partial, { savedAt: Date.now() });
+        localStorage.setItem(TOURNAMENT_SETUP_KEY, JSON.stringify(merged));
+    } catch (e) {
+        console.warn('Could not save tournament setup:', e);
+    }
+}
+
+function collectTournamentFormConfig() {
+    const hours = durationHoursInput ? (parseInt(durationHoursInput.value, 10) || 0) : 0;
+    const minutes = durationMinutesInput ? (parseInt(durationMinutesInput.value, 10) || 0) : 0;
+    const allowVariantsEl = document.getElementById('allow-variants');
+    const allowVariants = allowVariantsEl ? allowVariantsEl.checked : true;
+    const allowedVariants = ['standard'];
+    if (allowVariants) {
+        VARIANT_CHECKBOX_IDS.forEach(v => {
+            if (document.getElementById(`allow-${v}`)?.checked) {
+                allowedVariants.push(v);
+            }
+        });
+    }
+    return { hours, minutes, allowVariants, allowedVariants };
+}
+
+function applyTournamentFormConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return;
+    if (durationHoursInput && cfg.hours !== undefined && cfg.hours !== null && Number.isFinite(Number(cfg.hours))) {
+        durationHoursInput.value = String(Math.max(0, Math.min(24, Math.floor(Number(cfg.hours)))));
+    }
+    if (durationMinutesInput && cfg.minutes !== undefined && cfg.minutes !== null && Number.isFinite(Number(cfg.minutes))) {
+        durationMinutesInput.value = String(Math.max(0, Math.min(59, Math.floor(Number(cfg.minutes)))));
+    }
+    const allowVariantsEl = document.getElementById('allow-variants');
+    const variantPanelEl = document.getElementById('variant-selection');
+    if (cfg.allowVariants !== undefined && allowVariantsEl) {
+        allowVariantsEl.checked = Boolean(cfg.allowVariants);
+        if (variantPanelEl) {
+            variantPanelEl.style.display = allowVariantsEl.checked ? 'block' : 'none';
+        }
+    }
+    if (Array.isArray(cfg.allowedVariants)) {
+        VARIANT_CHECKBOX_IDS.forEach(v => {
+            const cb = document.getElementById(`allow-${v}`);
+            if (cb) cb.checked = cfg.allowedVariants.includes(v);
+        });
+    }
+}
+
+const VARIANT_QUICK_INFO = {
+    standard: {
+        label: '♔ Standard Chess',
+        summary: 'Classic turn-based chess with standard setup, clocks, castling, en passant, and checkmate rules.'
+    },
+    freestyle: {
+        label: '♟️ Freestyle (Chess 960)',
+        summary: 'Randomized mirrored back-rank setup (ID 0–959 or random). Castle by moving King onto Rook or c/g square.'
+    },
+    kungfu: {
+        label: '⚡ Kung Fu Chess',
+        summary: 'Real-time play with no turns or clocks — moved pieces enter a cooldown. Win by capturing the enemy King!'
+    },
+    crazyhouse: {
+        label: '🏠 Crazyhouse',
+        summary: 'Captured pieces join your Drop Reserve to re-drop on empty squares on your turn (no pawns on 1st/8th rank).'
+    },
+    kingofthehill: {
+        label: '⛰️ King of the Hill',
+        summary: 'Win by checkmate or moving your King onto any of the 4 green center squares (d4, d5, e4, e5).'
+    },
+    atomic: {
+        label: '💥 Atomic Chess',
+        summary: 'Captures trigger a 3×3 blast destroying adjacent non-pawns. Win by exploding the enemy King or checkmate; Kings cannot capture.'
+    }
+};
+
+function syncOfferVariantControls() {
+    if (!offerVariantSelect) return;
+    const val = offerVariantSelect.value;
+    const isKungFu = val === 'kungfu';
+
+    if (offerStartPosInput) {
+        offerStartPosInput.style.display = val === 'freestyle' ? 'block' : 'none';
+    }
+    if (offerCooldownInput) {
+        offerCooldownInput.style.display = isKungFu ? 'block' : 'none';
+    }
+    if (offerTimeControl) {
+        offerTimeControl.disabled = isKungFu;
+        offerTimeControl.style.opacity = isKungFu ? '0.5' : '1';
+    }
+    if (offerIncrement) {
+        offerIncrement.disabled = isKungFu;
+        offerIncrement.style.opacity = isKungFu ? '0.5' : '1';
+    }
+
+    const offerVariantDesc = document.getElementById('offer-variant-desc');
+    if (offerVariantDesc) {
+        const info = VARIANT_QUICK_INFO[val] || VARIANT_QUICK_INFO.standard;
+        const safeKey = Object.prototype.hasOwnProperty.call(VARIANT_QUICK_INFO, val) ? val : 'standard';
+        offerVariantDesc.innerHTML = `<span class="offer-variant-desc-text"><strong>${info.label}:</strong> ${info.summary}</span> <button type="button" class="variant-guide-link" onclick="scrollToGeneralInfo('${safeKey}')">Full rules ↓</button>`;
+    }
+}
+
+function restoreSavedFormSetup() {
+    const saved = loadSavedTournamentSetup();
+    if (!saved) return;
+
+    applyTournamentFormConfig(saved);
+
+    if (offerTimeControl && saved.offerTimeControl) {
+        const hasOption = Array.from(offerTimeControl.options).some(opt => opt.value === String(saved.offerTimeControl));
+        if (hasOption) offerTimeControl.value = String(saved.offerTimeControl);
+    }
+    if (offerIncrement && saved.offerIncrement !== undefined && saved.offerIncrement !== null) {
+        offerIncrement.value = String(saved.offerIncrement);
+    }
+    if (offerVariantSelect && saved.offerVariant) {
+        const hasOption = Array.from(offerVariantSelect.options).some(opt => opt.value === String(saved.offerVariant));
+        if (hasOption) offerVariantSelect.value = String(saved.offerVariant);
+    }
+    if (offerStartPosInput && typeof saved.offerStartPos === 'string') {
+        offerStartPosInput.value = saved.offerStartPos;
+    }
+    if (offerCooldownInput && saved.offerCooldown !== undefined && saved.offerCooldown !== null) {
+        offerCooldownInput.value = String(saved.offerCooldown);
+    }
+    syncOfferVariantControls();
+
+    const isLoggedIn = Boolean(typeof authToken !== 'undefined' && authToken && typeof authUsername !== 'undefined' && authUsername);
+    if (!isLoggedIn && playerNameInput && !isComputerCheckbox.checked && !playerNameInput.value) {
+        const draftName = (saved.playerNameDraft || saved.lastHumanPlayer || '').trim();
+        if (draftName) playerNameInput.value = draftName;
+    }
+}
+
+function formatDurationSummary(hours, minutes) {
+    const h = parseInt(hours, 10) || 0;
+    const m = parseInt(minutes, 10) || 0;
+    if (h > 0 && m > 0) return `${h}h ${m}m`;
+    if (h > 0) return `${h}h`;
+    if (m > 0) return `${m}m`;
+    return '0m';
+}
+
+function getSavedCandidatePlayers(data) {
+    const saved = loadSavedTournamentSetup();
+    const candidates = [];
+    const seen = new Set();
+
+    const addCandidate = (entry) => {
+        if (!entry || !entry.name) return;
+        const name = String(entry.name).trim();
+        if (!name) return;
+        const key = name.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        candidates.push({
+            name,
+            isComputer: Boolean(entry.isComputer),
+            level: entry.isComputer ? entry.level : null
+        });
+    };
+
+    if (data && Array.isArray(data.lastRoster)) {
+        data.lastRoster.forEach(addCandidate);
+    }
+
+    if (saved) {
+        const isLoggedIn = Boolean(typeof authToken !== 'undefined' && authToken && typeof authUsername !== 'undefined' && authUsername);
+        const humanName = (isLoggedIn ? authUsername : (saved.lastHumanPlayer || '')).trim();
+        if (humanName) {
+            addCandidate({ name: humanName, isComputer: false, level: null });
+        }
+        if (Array.isArray(saved.lastComputerPlayers)) {
+            saved.lastComputerPlayers.forEach(bot => {
+                if (bot && bot.name) {
+                    addCandidate({ name: bot.name, isComputer: true, level: bot.level });
+                }
+            });
+        }
+    }
+
+    return candidates;
+}
+
+function updateFinishedTournamentBanner(data) {
+    const banner = document.getElementById('finished-tournament-banner');
+    const summaryEl = document.getElementById('finished-tournament-summary');
+    if (!banner || !summaryEl) return;
+
+    const isFinished = Boolean(
+        data &&
+        !data.isRunning &&
+        data.startTime &&
+        data.durationLimit > 0 &&
+        Array.isArray(data.players) &&
+        data.players.length >= 2
+    );
+
+    if (!isFinished) {
+        banner.style.display = 'none';
+        return;
+    }
+
+    summaryEl.textContent = `All ${data.players.length} players are still registered — start a rematch or add time without recreating anyone.`;
+    banner.style.display = 'flex';
+}
+
+function updateExtendControls(data) {
+    const controls = document.getElementById('extend-time-controls');
+    if (!controls) return;
+
+    const hasEnoughPlayers = Boolean(data && Array.isArray(data.players) && data.players.length >= 2);
+    const isRunningOrFinished = Boolean(
+        data &&
+        (data.isRunning || (data.startTime && data.durationLimit > 0))
+    );
+
+    controls.style.display = (hasEnoughPlayers && isRunningOrFinished) ? 'flex' : 'none';
+}
+
+function updateRestoreSetupBanner(data) {
+    const banner = document.getElementById('restore-setup-banner');
+    const summaryEl = document.getElementById('restore-setup-summary');
+    if (!banner || !summaryEl) return;
+
+    const players = (data && Array.isArray(data.players)) ? data.players : [];
+    const isFinishedWithPlayers = Boolean(data && !data.isRunning && data.startTime && data.durationLimit > 0 && players.length >= 2);
+    if ((data && data.isRunning) || isFinishedWithPlayers || restoreBannerDismissed) {
+        banner.style.display = 'none';
+        return;
+    }
+
+    const candidates = getSavedCandidatePlayers(data);
+    if (candidates.length === 0) {
+        banner.style.display = 'none';
+        return;
+    }
+
+    const existingNames = new Set(players.map(p => (p.name || '').toLowerCase()));
+    const missing = candidates.filter(c => !existingNames.has(c.name.toLowerCase()));
+
+    if (missing.length === 0) {
+        banner.style.display = 'none';
+        return;
+    }
+
+    const saved = loadSavedTournamentSetup();
+    const parts = [];
+    const previewNames = missing.slice(0, 4).map(m => m.name).join(', ');
+    const moreText = missing.length > 4 ? ` +${missing.length - 4} more` : '';
+    parts.push(`Restores ${missing.length} character${missing.length === 1 ? '' : 's'}: ${previewNames}${moreText}`);
+
+    const cfg = (data && data.lastConfig) ? data.lastConfig : null;
+    if (cfg && cfg.durationLimit > 0) {
+        const totalMinutes = Math.max(1, Math.round(cfg.durationLimit / 60000));
+        parts.push(`Duration: ${formatDurationSummary(Math.floor(totalMinutes / 60), totalMinutes % 60)}`);
+    } else if (saved && (saved.hours !== undefined || saved.minutes !== undefined)) {
+        parts.push(`Duration: ${formatDurationSummary(saved.hours, saved.minutes)}`);
+    }
+
+    const allowedVariants = (cfg && Array.isArray(cfg.allowedVariants))
+        ? cfg.allowedVariants
+        : (saved && Array.isArray(saved.allowedVariants) ? saved.allowedVariants : null);
+    const allowVariants = cfg ? cfg.allowVariants : (saved ? saved.allowVariants : undefined);
+
+    if (allowVariants === false) {
+        parts.push('Standard only');
+    } else if (allowedVariants && allowedVariants.length > 0) {
+        const labels = allowedVariants.map(v => VARIANT_LABELS[v] || v);
+        parts.push(`Variants: ${labels.join(', ')}`);
+    }
+
+    summaryEl.textContent = parts.join(' • ');
+    banner.style.display = 'flex';
+}
+
+async function restorePreviousTournamentSetup() {
+    const btn = document.getElementById('restore-setup-btn');
+    const saved = loadSavedTournamentSetup();
+    const serverHasRoster = Boolean(latestStatusData && Array.isArray(latestStatusData.lastRoster) && latestStatusData.lastRoster.length > 0);
+    if (!saved && !serverHasRoster) return;
+
+    const originalText = btn ? btn.textContent : 'Restore Previous Setup';
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Restoring...';
+    }
+
+    try {
+        if (saved) applyTournamentFormConfig(saved);
+
+        let restoredCount = 0;
+        let lastError = null;
+        const isLoggedIn = Boolean(typeof authToken !== 'undefined' && authToken && typeof authUsername !== 'undefined' && authUsername);
+
+        // 1. Restore server-side lastRoster first when available
+        if (serverHasRoster) {
+            const res = await fetch(`${API_URL}/api/restore-roster`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' }
+            });
+            const data = await res.json();
+            if (res.ok) {
+                restoredCount += Number(data.restoredCount) || 0;
+                if (data.config && data.config.durationLimit > 0) {
+                    const totalMinutes = Math.max(1, Math.round(data.config.durationLimit / 60000));
+                    const restoredCfg = {
+                        hours: Math.floor(totalMinutes / 60),
+                        minutes: totalMinutes % 60,
+                        allowVariants: Boolean(data.config.allowVariants),
+                        allowedVariants: Array.isArray(data.config.allowedVariants) ? data.config.allowedVariants : ['standard']
+                    };
+                    applyTournamentFormConfig(restoredCfg);
+                    saveTournamentSetup(restoredCfg);
+                }
+            } else {
+                lastError = data.error || 'Could not restore server roster';
+            }
+        }
+
+        // 2. Check current players and register any remaining missing entries from localStorage
+        let livePlayers = [];
+        try {
+            const statusRes = await fetch(`${API_URL}/api/status`);
+            if (statusRes.ok) {
+                const statusData = await statusRes.json();
+                livePlayers = Array.isArray(statusData.players) ? statusData.players : [];
+            }
+        } catch (err) {
+            livePlayers = currentPlayers || [];
+        }
+        const liveNames = new Set(livePlayers.map(p => (p.name || '').toLowerCase()));
+
+        if (saved) {
+            const humanToRestore = isLoggedIn ? authUsername : (saved.lastHumanPlayer || '').trim();
+            if (humanToRestore && !liveNames.has(humanToRestore.toLowerCase())) {
+                const headers = { 'Content-Type': 'application/json' };
+                if (isLoggedIn) {
+                    headers['Authorization'] = `Bearer ${authToken}`;
+                }
+                const res = await fetch(`${API_URL}/api/register`, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({
+                        name: humanToRestore,
+                        isComputer: false,
+                        level: null,
+                        browserId: myBrowserId
+                    })
+                });
+                const data = await res.json();
+                if (res.ok) {
+                    const finalName = data.name || humanToRestore;
+                    localStorage.setItem(STORAGE_KEY, finalName);
+                    myPlayerName = finalName;
+                    liveNames.add(finalName.toLowerCase());
+                    restoredCount++;
+                } else if (data.existingPlayer) {
+                    localStorage.setItem(STORAGE_KEY, data.existingPlayer);
+                    myPlayerName = data.existingPlayer;
+                    liveNames.add(data.existingPlayer.toLowerCase());
+                } else if (!lastError) {
+                    lastError = data.error || 'Could not restore player';
+                }
+            }
+
+            const bots = Array.isArray(saved.lastComputerPlayers) ? saved.lastComputerPlayers : [];
+            for (const bot of bots) {
+                if (!bot || !bot.name || liveNames.has(bot.name.toLowerCase())) continue;
+                const res = await fetch(`${API_URL}/api/register`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        name: bot.name,
+                        isComputer: true,
+                        level: bot.level,
+                        browserId: null
+                    })
+                });
+                const data = await res.json();
+                if (res.ok || (res.status === 400 && data.alreadyRegistered)) {
+                    liveNames.add(bot.name.toLowerCase());
+                    if (res.ok) restoredCount++;
+                } else if (!lastError) {
+                    lastError = data.error || `Could not restore ${bot.name}`;
+                }
+            }
+        }
+
+        // 3. Re-sync myPlayerName if our human player is back on the server
+        const expectedHuman = (isLoggedIn ? authUsername : (saved && saved.lastHumanPlayer ? saved.lastHumanPlayer : '')).trim();
+        if (expectedHuman && liveNames.has(expectedHuman.toLowerCase())) {
+            const matched = livePlayers.find(p => p.name && p.name.toLowerCase() === expectedHuman.toLowerCase());
+            const finalName = matched ? matched.name : expectedHuman;
+            localStorage.setItem(STORAGE_KEY, finalName);
+            myPlayerName = finalName;
+        }
+
+        restoreBannerDismissed = true;
+        await updateStatus();
+        if (restoredCount > 0) {
+            showMessage(`Restored ${restoredCount} character${restoredCount === 1 ? '' : 's'}! Click "Start Tournament" when ready.`, 'success');
+        } else if (lastError) {
+            showMessage(escapeHtml(lastError), 'error');
+        } else {
+            showMessage('All saved characters are already registered.', 'success');
+        }
+    } catch (error) {
+        console.error('Error restoring tournament setup:', error);
+        showMessage('Error restoring previous setup', 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = originalText;
+        }
+    }
+}
+
+async function rematchSamePlayers() {
+    const cfg = collectTournamentFormConfig();
+    let durationMinutes = (cfg.hours * 60) + cfg.minutes;
+    let allowVariants = cfg.allowVariants;
+    let allowedVariants = cfg.allowedVariants;
+
+    if (durationMinutes <= 0) {
+        const serverCfg = latestStatusData && latestStatusData.config;
+        if (serverCfg && serverCfg.durationLimit > 0) {
+            durationMinutes = Math.max(1, Math.round(serverCfg.durationLimit / 60000));
+            allowVariants = Boolean(serverCfg.allowVariants);
+            allowedVariants = Array.isArray(serverCfg.allowedVariants) ? serverCfg.allowedVariants : allowedVariants;
+        } else {
+            durationMinutes = 30;
+        }
+    }
+
+    try {
+        const response = await fetch(`${API_URL}/api/start`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                durationMinutes,
+                allowVariants,
+                allowedVariants
+            })
+        });
+        const data = await response.json();
+        if (response.ok) {
+            celebrationShown = false;
+            userEditedTournamentConfig = false;
+            closeCelebration();
+            showMessage(`Rematch started (${durationMinutes}m) with the same players!`, 'success');
+            await updateStatus();
+        } else {
+            showMessage(escapeHtml(data.error || 'Could not start rematch'), 'error');
+        }
+    } catch (error) {
+        console.error('Error starting rematch:', error);
+        showMessage('Error starting rematch', 'error');
+    }
+}
+
+async function extendTournamentTime(addMinutes) {
+    const mins = Number(addMinutes);
+    if (!Number.isFinite(mins) || mins <= 0) return;
+
+    try {
+        const response = await fetch(`${API_URL}/api/extend`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ addMinutes: mins })
+        });
+        const data = await response.json();
+        if (response.ok) {
+            celebrationShown = false;
+            closeCelebration();
+            showMessage(escapeHtml(data.message || `Added +${mins}m`), 'success');
+            await updateStatus();
+        } else {
+            showMessage(escapeHtml(data.error || 'Could not extend tournament time'), 'error');
+        }
+    } catch (error) {
+        console.error('Error extending tournament time:', error);
+        showMessage('Error extending tournament time', 'error');
+    }
+}
 
 // Generate or retrieve persistent browser ID
 function getBrowserId() {
@@ -86,6 +601,9 @@ isComputerCheckbox.addEventListener('change', () => {
     computerLevelSelect.disabled = !isComputerCheckbox.checked;
     if (typeof updateAuthUI === 'function') {
         updateAuthUI();
+    }
+    if (typeof tutorialActive !== 'undefined' && tutorialActive) {
+        syncGuidedTutorialState();
     }
 });
 
@@ -140,12 +658,46 @@ function populateComputerLevels() {
 populateComputerLevels();
 
 // Show message
+let messageTimeout = null;
 function showMessage(text, type = 'success') {
     messageDiv.innerHTML = text;
     messageDiv.className = `message ${type} show`;
-    setTimeout(() => {
+    if (messageTimeout) clearTimeout(messageTimeout);
+    messageTimeout = setTimeout(() => {
         messageDiv.classList.remove('show');
     }, 5000);
+}
+
+const registerFeedback = document.getElementById('register-feedback');
+const authFeedback = document.getElementById('auth-feedback');
+
+function showInlineFeedback(el, text, type = 'error') {
+    if (!el) return;
+    el.textContent = text;
+    el.className = `inline-feedback ${type} show`;
+}
+
+function clearInlineFeedback(el) {
+    if (!el) return;
+    el.textContent = '';
+    el.className = 'inline-feedback';
+}
+
+if (playerNameInput) {
+    playerNameInput.addEventListener('input', () => {
+        clearInlineFeedback(registerFeedback);
+        if (!isComputerCheckbox.checked && !playerNameInput.readOnly) {
+            saveTournamentSetup({ playerNameDraft: playerNameInput.value.trim() });
+        }
+    });
+}
+const authUsernameInputEl = document.getElementById('auth-username');
+const authPasswordInputEl = document.getElementById('auth-password');
+if (authUsernameInputEl) {
+    authUsernameInputEl.addEventListener('input', () => clearInlineFeedback(authFeedback));
+}
+if (authPasswordInputEl) {
+    authPasswordInputEl.addEventListener('input', () => clearInlineFeedback(authFeedback));
 }
 
 // BroadcastChannel for cross-tab communication
@@ -163,6 +715,13 @@ gameChannel.onmessage = (event) => {
 
 // Open game window (now navigates in the same tab)
 function openGameWindow(url, gameId) {
+    if (gameId) {
+        openedGames.add(gameId);
+        sessionStorage.setItem('openedGames', JSON.stringify([...openedGames]));
+    }
+    if (typeof tutorialActive !== 'undefined' && tutorialActive) {
+        endGuidedTutorial(true);
+    }
     window.location.href = url;
     return window;
 }
@@ -242,22 +801,6 @@ async function updateStatus() {
                     startBtn.textContent = 'Update Tournament';
                     startBtn.classList.remove('btn-success');
                     startBtn.classList.add('btn-primary');
-
-                    // Pre-fill form with current config if available
-                    if (data.config) {
-                        const allowVariantsCheckbox = document.getElementById('allow-variants');
-                        if (allowVariantsCheckbox) allowVariantsCheckbox.checked = data.config.allowVariants;
-
-                        const variantPanel = document.getElementById('variant-selection');
-                        if (variantPanel) variantPanel.style.display = data.config.allowVariants ? 'block' : 'none';
-
-                        if (data.config.allowedVariants) {
-                            ['freestyle', 'kungfu', 'crazyhouse', 'kingofthehill', 'atomic'].forEach(v => {
-                                const cb = document.getElementById(`allow-${v}`);
-                                if (cb) cb.checked = data.config.allowedVariants.includes(v);
-                            });
-                        }
-                    }
                 }
             }
         } else {
@@ -294,6 +837,46 @@ async function updateStatus() {
             }
         }
 
+        // Sync server tournament config into form inputs (works for both Running and Finished tournaments)
+        if (data.config && data.config.durationLimit > 0) {
+            const configKey = `${data.config.durationLimit}|${data.config.allowVariants}|${(data.config.allowedVariants || []).join(',')}`;
+            if (configKey !== lastSyncedServerConfigKey || (!userEditedTournamentConfig && lastSyncedServerConfigKey === null)) {
+                const totalMinutes = Math.max(1, Math.round(data.config.durationLimit / 60000));
+                const hours = Math.floor(totalMinutes / 60);
+                const minutes = totalMinutes % 60;
+                const syncedCfg = {
+                    hours,
+                    minutes,
+                    allowVariants: Boolean(data.config.allowVariants),
+                    allowedVariants: Array.isArray(data.config.allowedVariants) ? data.config.allowedVariants : ['standard']
+                };
+                applyTournamentFormConfig(syncedCfg);
+                saveTournamentSetup(syncedCfg);
+                lastSyncedServerConfigKey = configKey;
+                userEditedTournamentConfig = false;
+            }
+        }
+
+        // Snapshot active roster locally so setup can be restored after a cold-start or reset
+        if (Array.isArray(data.players) && data.players.length > 0) {
+            const cpuSnapshot = data.players
+                .filter(p => p.isComputer)
+                .map(p => ({ name: p.name, level: p.level }));
+            const humanEntry = myPlayerName
+                ? data.players.find(p => p.name && p.name.toLowerCase() === myPlayerName.toLowerCase() && !p.isComputer)
+                : null;
+            const snapshot = { lastComputerPlayers: cpuSnapshot };
+            if (humanEntry) {
+                snapshot.lastHumanPlayer = humanEntry.name;
+            }
+            saveTournamentSetup(snapshot);
+        }
+
+        // Update finished, extend, and restore banner visibility
+        updateFinishedTournamentBanner(data);
+        updateExtendControls(data);
+        updateRestoreSetupBanner(data);
+
         // Update leaderboard
         if (data.players.length === 0) {
             setHTML(leaderboard, '<p class="empty-state">No players registered yet</p>');
@@ -317,6 +900,7 @@ async function updateStatus() {
         // Store players for dropdown updates
         console.log('[updateStatus] Players from server:', data.players.length, data.players.map(p => p.name));
         currentPlayers = data.players;
+        latestStatusData = data;
         updatePlayerDropdowns(data.players);
 
         // Update active games list
@@ -324,6 +908,14 @@ async function updateStatus() {
 
         // Update open offers
         updateOpenOffers(data.offers || []);
+
+        // Update Getting Started live checklist & active guided tutorial
+        if (typeof updateGettingStartedChecklist === 'function') {
+            updateGettingStartedChecklist();
+        }
+        if (typeof tutorialActive !== 'undefined' && tutorialActive) {
+            syncGuidedTutorialState();
+        }
 
     } catch (error) {
         console.error('Error updating status:', error);
@@ -497,7 +1089,7 @@ window.acceptOffer = async (offerId) => {
         if (response.ok) {
             // Open game for acceptor (only if gameId is valid)
             if (data.gameId) {
-                openGameWindow(`game.html?gameId=${data.gameId}&player=${playerName}`, data.gameId);
+                openGameWindow(`game.html?gameId=${data.gameId}&player=${encodeURIComponent(playerName)}`, data.gameId);
                 showMessage(`Game started! Tab opened for ${playerName}`, 'success');
             } else {
                 showMessage('Game created but no ID returned', 'error');
@@ -517,6 +1109,7 @@ async function updateActiveGames() {
         const response = await fetch(`${API_URL}/api/games`);
         const data = await response.json();
         const activeGamesDiv = document.getElementById('active-games');
+        latestActiveGamesCount = Array.isArray(data.games) ? data.games.length : 0;
 
         // Auto-open game tab for human players when their game starts
         if (myPlayerName) {
@@ -559,6 +1152,10 @@ async function updateActiveGames() {
                 // Variant badge for active games
                 const variantBadge = getVariantBadge(game.variant);
 
+                const gameUrl = myPlayerName
+                    ? `game.html?gameId=${encodeURIComponent(game.gameId)}&player=${encodeURIComponent(myPlayerName)}`
+                    : `game.html?gameId=${encodeURIComponent(game.gameId)}`;
+
                 return `
                     <div class="player-item" style="flex-direction: column; align-items: flex-start; gap: 0.5rem;">
                         <div style="display: flex; justify-content: space-between; width: 100%; align-items: center;">
@@ -568,8 +1165,8 @@ async function updateActiveGames() {
                                 ${variantBadge}
                             </span>
                             <span class="score">
-                                <a href="#" onclick="openGameWindow('game.html?gameId=${game.gameId}', '${game.gameId}'); return false;" style="color: var(--accent); text-decoration: none; cursor: pointer;">
-                                    ${statusText} →
+                                <a href="${escapeHtml(gameUrl)}" data-game-id="${escapeHtml(game.gameId)}" onclick="openGameWindow(this.getAttribute('href'), this.dataset.gameId); return false;" style="color: var(--accent); text-decoration: none; cursor: pointer;">
+                                    ${escapeHtml(statusText)} →
                                 </a>
                             </span>
                         </div>
@@ -596,6 +1193,12 @@ async function updateActiveGames() {
                 }
             });
         }
+        if (typeof updateGettingStartedChecklist === 'function') {
+            updateGettingStartedChecklist();
+        }
+        if (typeof tutorialActive !== 'undefined' && tutorialActive) {
+            syncGuidedTutorialState();
+        }
     } catch (error) {
         console.error('Error updating active games:', error);
     }
@@ -604,13 +1207,16 @@ async function updateActiveGames() {
 // Register player
 registerForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    clearInlineFeedback(registerFeedback);
     const name = playerNameInput.value.trim();
     const isComputer = isComputerCheckbox.checked;
     const level = isComputer ? parseFloat(computerLevelSelect.value) : null;
 
     // Client-side check for existing human registration on this device
     if (!isComputer && myPlayerName) {
-        showMessage(`You are already registered as <strong>${myPlayerName}</strong>. Only one human player per device is allowed.`, 'error');
+        const msg = `You are already registered as ${myPlayerName}. Only one human player per device is allowed.`;
+        showMessage(`You are already registered as <strong>${escapeHtml(myPlayerName)}</strong>. Only one human player per device is allowed.`, 'error');
+        showInlineFeedback(registerFeedback, msg, 'error');
         return;
     }
 
@@ -630,13 +1236,19 @@ registerForm.addEventListener('submit', async (e) => {
 
         if (response.ok) {
             const playerType = isComputer ? ` (Computer Level ${level})` : '';
-            showMessage(`${data.message}${playerType}`, 'success');
+            const okMsg = `${data.message}${playerType}`;
+            showMessage(escapeHtml(okMsg), 'success');
+            showInlineFeedback(registerFeedback, okMsg, 'success');
 
             // Save to local storage if human
             if (!isComputer) {
                 const finalName = data.name || name;
                 localStorage.setItem(STORAGE_KEY, finalName);
                 myPlayerName = finalName;
+                if (typeof tutorialActive !== 'undefined' && tutorialActive && tutorialStepIndex === 0) {
+                    setTutorialStatusOverride(`✅ Registered as ${finalName}! Moving to Step 2...`, 'status-ready');
+                    scheduleTutorialAutoAdvance(0, 1, 700);
+                }
             }
 
             playerNameInput.value = '';
@@ -646,7 +1258,9 @@ registerForm.addEventListener('submit', async (e) => {
             // Wait a moment for server to update before fetching status
             setTimeout(updateStatus, 300);
         } else {
-            showMessage(data.error, 'error');
+            const errMsg = data.error || 'Error registering player';
+            showMessage(escapeHtml(errMsg), 'error');
+            showInlineFeedback(registerFeedback, errMsg, 'error');
 
             // If server says this browser already has a player, restore localStorage
             if (data.existingPlayer) {
@@ -657,6 +1271,7 @@ registerForm.addEventListener('submit', async (e) => {
         }
     } catch (error) {
         showMessage('Error registering player', 'error');
+        showInlineFeedback(registerFeedback, 'Error registering player', 'error');
     }
 });
 
@@ -687,7 +1302,7 @@ if (defaultRegisterBtn) {
 
                     if (response.ok) {
                         registeredCount++;
-                    } else if (response.status === 400 && data.error === 'Player already exists') {
+                    } else if (response.status === 400 && (data.alreadyRegistered || data.error === 'Player already exists')) {
                         skippedCount++;
                     } else {
                         errors.push(`${name}: ${data.error || 'Failed to register'}`);
@@ -707,17 +1322,30 @@ if (defaultRegisterBtn) {
                 if (errors.length > 0) {
                     summaryParts.push(`${errors.length} failed`);
                 }
-                showMessage(
-                    summaryParts.length > 1
-                        ? `${summaryParts[0]} (${summaryParts.slice(1).join(', ')})`
-                        : `${summaryParts[0]} (cpu -1 to cpu 2)`,
-                    errors.length > 0 ? 'error' : 'success'
-                );
+                const summaryMsg = summaryParts.length > 1
+                    ? `${summaryParts[0]} (${summaryParts.slice(1).join(', ')})`
+                    : `${summaryParts[0]} (cpu -1 to cpu 2)`;
+                const summaryType = errors.length > 0 ? 'error' : 'success';
+                showMessage(escapeHtml(summaryMsg), summaryType);
+                showInlineFeedback(registerFeedback, summaryMsg, summaryType);
                 await updateStatus();
+                if (typeof tutorialActive !== 'undefined' && tutorialActive && tutorialStepIndex === 1 && currentPlayers.length >= 2) {
+                    setTutorialStatusOverride(`✅ ${currentPlayers.length} players ready! Moving to Step 3...`, 'status-ready');
+                    scheduleTutorialAutoAdvance(1, 2, 800);
+                }
             } else if (skippedCount === DEFAULT_CPU_LEVELS.length) {
-                showMessage('All 6 default CPU players are already registered', 'error');
+                const msg = 'All 6 default CPU players are already registered';
+                showMessage(msg, 'error');
+                showInlineFeedback(registerFeedback, msg, 'error');
+                await updateStatus();
+                if (typeof tutorialActive !== 'undefined' && tutorialActive && tutorialStepIndex === 1 && currentPlayers.length >= 2) {
+                    setTutorialStatusOverride(`✅ ${currentPlayers.length} players ready! Moving to Step 3...`, 'status-ready');
+                    scheduleTutorialAutoAdvance(1, 2, 800);
+                }
             } else {
-                showMessage(errors[0] || 'Error registering default CPU players', 'error');
+                const msg = errors[0] || 'Error registering default CPU players';
+                showMessage(escapeHtml(msg), 'error');
+                showInlineFeedback(registerFeedback, msg, 'error');
             }
         } finally {
             defaultRegisterBtn.disabled = false;
@@ -774,15 +1402,22 @@ if (startForm) {
                     hours,
                     minutes,
                     allowVariants,
-                    allowedVariants // Send specific allowed variants
+                    allowedVariants, // Send specific allowed variants
+                    update: Boolean(latestStatusData && latestStatusData.isRunning)
                 })
             });
             const data = await response.json();
             console.log('Start tournament response:', data);
 
             if (response.ok) {
+                userEditedTournamentConfig = false;
+                saveTournamentSetup({ hours, minutes, allowVariants, allowedVariants });
                 showMessage(data.message, 'success');
-                updateStatus();
+                await updateStatus();
+                if (typeof tutorialActive !== 'undefined' && tutorialActive && tutorialStepIndex === 2) {
+                    setTutorialStatusOverride('🎉 Tournament started! Moving to Step 4...', 'status-ready');
+                    scheduleTutorialAutoAdvance(2, 3, 700);
+                }
             } else {
                 showMessage(data.error, 'error');
             }
@@ -803,26 +1438,79 @@ const offerTimeControl = document.getElementById('offer-time-control');
 const offerIncrement = document.getElementById('offer-increment');
 
 if (offerVariantSelect) {
-    offerVariantSelect.addEventListener('change', (e) => {
-        const isKungFu = e.target.value === 'kungfu';
+    offerVariantSelect.addEventListener('change', () => {
+        syncOfferVariantControls();
+        saveTournamentSetup({ offerVariant: offerVariantSelect.value });
+    });
+}
 
-        // Show start position for freestyle
-        if (offerStartPosInput) {
-            offerStartPosInput.style.display = e.target.value === 'freestyle' ? 'block' : 'none';
-        }
-        // Show cooldown for kungfu
-        if (offerCooldownInput) {
-            offerCooldownInput.style.display = isKungFu ? 'block' : 'none';
-        }
-        // Grey out time controls for kungfu (not used)
-        if (offerTimeControl) {
-            offerTimeControl.disabled = isKungFu;
-            offerTimeControl.style.opacity = isKungFu ? '0.5' : '1';
-        }
-        if (offerIncrement) {
-            offerIncrement.disabled = isKungFu;
-            offerIncrement.style.opacity = isKungFu ? '0.5' : '1';
-        }
+// Persist tournament setup form edits immediately
+function handleTournamentConfigEdit() {
+    userEditedTournamentConfig = true;
+    saveTournamentSetup(collectTournamentFormConfig());
+}
+if (durationHoursInput) {
+    durationHoursInput.addEventListener('input', handleTournamentConfigEdit);
+    durationHoursInput.addEventListener('change', handleTournamentConfigEdit);
+}
+if (durationMinutesInput) {
+    durationMinutesInput.addEventListener('input', handleTournamentConfigEdit);
+    durationMinutesInput.addEventListener('change', handleTournamentConfigEdit);
+}
+if (allowVariantsCheckbox) {
+    allowVariantsCheckbox.addEventListener('change', handleTournamentConfigEdit);
+}
+VARIANT_CHECKBOX_IDS.forEach(v => {
+    const cb = document.getElementById(`allow-${v}`);
+    if (cb) cb.addEventListener('change', handleTournamentConfigEdit);
+});
+
+// Persist game offer form selections
+if (offerTimeControl) {
+    offerTimeControl.addEventListener('change', () => saveTournamentSetup({ offerTimeControl: offerTimeControl.value }));
+}
+if (offerIncrement) {
+    offerIncrement.addEventListener('input', () => saveTournamentSetup({ offerIncrement: offerIncrement.value }));
+    offerIncrement.addEventListener('change', () => saveTournamentSetup({ offerIncrement: offerIncrement.value }));
+}
+if (offerStartPosInput) {
+    offerStartPosInput.addEventListener('input', () => saveTournamentSetup({ offerStartPos: offerStartPosInput.value }));
+}
+if (offerCooldownInput) {
+    offerCooldownInput.addEventListener('input', () => saveTournamentSetup({ offerCooldown: offerCooldownInput.value }));
+    offerCooldownInput.addEventListener('change', () => saveTournamentSetup({ offerCooldown: offerCooldownInput.value }));
+}
+
+const restoreSetupBtn = document.getElementById('restore-setup-btn');
+if (restoreSetupBtn) {
+    restoreSetupBtn.addEventListener('click', restorePreviousTournamentSetup);
+}
+const rematchBtn = document.getElementById('rematch-btn');
+if (rematchBtn) {
+    rematchBtn.addEventListener('click', rematchSamePlayers);
+}
+const continue15mBtn = document.getElementById('continue-15m-btn');
+if (continue15mBtn) {
+    continue15mBtn.addEventListener('click', () => extendTournamentTime(15));
+}
+const celebrationRematchBtn = document.getElementById('celebration-rematch-btn');
+if (celebrationRematchBtn) {
+    celebrationRematchBtn.addEventListener('click', rematchSamePlayers);
+}
+const celebrationExtendBtn = document.getElementById('celebration-extend-btn');
+if (celebrationExtendBtn) {
+    celebrationExtendBtn.addEventListener('click', () => extendTournamentTime(15));
+}
+document.querySelectorAll('.extend-time-btn[data-extend-minutes]').forEach(btn => {
+    btn.addEventListener('click', () => extendTournamentTime(btn.getAttribute('data-extend-minutes')));
+});
+const dismissRestoreSetupBtn = document.getElementById('dismiss-restore-setup-btn');
+if (dismissRestoreSetupBtn) {
+    dismissRestoreSetupBtn.addEventListener('click', () => {
+        restoreBannerDismissed = true;
+        saveTournamentSetup({ lastHumanPlayer: null, lastComputerPlayers: [] });
+        const banner = document.getElementById('restore-setup-banner');
+        if (banner) banner.style.display = 'none';
     });
 }
 
@@ -885,7 +1573,7 @@ createOfferForm.addEventListener('submit', async (e) => {
         if (response.ok) {
             if (data.gameStarted && data.gameId) {
                 // Only open tab if game actually started with valid ID
-                openGameWindow(`game.html?gameId=${data.gameId}&player=${playerName}`, data.gameId);
+                openGameWindow(`game.html?gameId=${data.gameId}&player=${encodeURIComponent(player1)}`, data.gameId);
                 showMessage(data.message, 'success');
             } else if (!data.gameStarted) {
                 showMessage('Offer posted! Waiting for opponent...', 'success');
@@ -934,8 +1622,8 @@ if (gameForm) {
             const data = await response.json();
 
             if (response.ok && data.gameId) {
-                openGameWindow(`game.html?gameId=${data.gameId}&player=${player1Name}`, data.gameId);
-                const p2Link = `game.html?gameId=${data.gameId}&player=${player2Name}`;
+                openGameWindow(`game.html?gameId=${encodeURIComponent(data.gameId)}&player=${encodeURIComponent(player1Name)}`, data.gameId);
+                const p2Link = `game.html?gameId=${encodeURIComponent(data.gameId)}&player=${encodeURIComponent(player2Name)}`;
                 showMessage(`Game started! Player 1 tab opened. <a href="${p2Link}" target="_blank">Open Player 2 View</a>`, 'success');
             } else if (response.ok) {
                 showMessage('Game created but no ID returned', 'error');
@@ -952,14 +1640,31 @@ if (gameForm) {
 // This prevents the browser from thinking the page is still loading (tab spinner)
 window.addEventListener('load', () => {
     updateStatus();
-    statusInterval = setInterval(updateStatus, 1000);
+    if (!statusInterval) {
+        statusInterval = setInterval(updateStatus, 1000);
+    }
+});
+
+// Immediately sync live tournament state when returning via browser Back button (including bfcache)
+window.addEventListener('pageshow', () => {
+    myPlayerName = localStorage.getItem(STORAGE_KEY);
+    updateStatus();
+    if (!statusInterval) {
+        statusInterval = setInterval(updateStatus, 1000);
+    }
+});
+
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+        updateStatus();
+    }
 });
 
 // Reset tournament handler
 if (resetBtn) {
     resetBtn.addEventListener('click', async () => {
         // Confirmation dialog to prevent accidental resets
-        if (!confirm('Reset tournament? This will clear all games and reset scores, but keep registered players.')) {
+        if (!confirm('Reset tournament? This will stop the tournament and clear all active games, scores, and registered players. (Use "Clear Scores" to keep players.)')) {
             return;
         }
 
@@ -970,7 +1675,11 @@ if (resetBtn) {
             const data = await response.json();
 
             if (response.ok) {
-                showMessage('Tournament reset successfully', 'success');
+                // Keep saved roster in localStorage so players can be restored in one click
+                lastSyncedServerConfigKey = null;
+                userEditedTournamentConfig = false;
+                restoreBannerDismissed = false;
+                showMessage('Tournament reset. Click "Restore Previous Setup" anytime to bring back your players.', 'success');
 
                 // Update status immediately
                 updateStatus();
@@ -1029,6 +1738,9 @@ const confettiContainer = document.getElementById('confetti-container');
 
 // Show celebration modal with results
 function showCelebration(players) {
+    if (typeof tutorialActive !== 'undefined' && tutorialActive) {
+        endGuidedTutorial(true);
+    }
     if (!celebrationModal || !celebrationResults) {
         console.error('Celebration modal elements not found');
         return;
@@ -1091,11 +1803,6 @@ function showCelebration(players) {
 
     // Create confetti
     createConfetti();
-
-    // Auto-close after 15 seconds
-    setTimeout(() => {
-        closeCelebration();
-    }, 15000);
 }
 
 // Create confetti particles
@@ -1301,6 +2008,7 @@ async function syncCurrentAccount() {
 }
 
 async function handleSignup() {
+    clearInlineFeedback(authFeedback);
     const usernameInput = document.getElementById('auth-username');
     const passwordInput = document.getElementById('auth-password');
     const username = usernameInput.value;
@@ -1314,23 +2022,28 @@ async function handleSignup() {
         });
         const data = await res.json();
         if (data.success) {
+            clearInlineFeedback(authFeedback);
             saveAuthSession(data);
             usernameInput.value = '';
             passwordInput.value = '';
             const menu = document.getElementById('account-menu');
             if (menu) menu.classList.remove('show');
-            showMessage(`Account "${data.username}" created! Shared across TAT & TAT 2.`, 'success');
+            showMessage(`Account "${escapeHtml(data.username)}" created! Shared across TAT & TAT 2.`, 'success');
             refreshAllTimeLeaderboard();
         } else {
-            showMessage(data.error || 'Signup failed', 'error');
+            const errMsg = data.error || 'Signup failed';
+            showMessage(escapeHtml(errMsg), 'error');
+            showInlineFeedback(authFeedback, errMsg, 'error');
         }
     } catch (e) {
         console.error(e);
         showMessage('Error connecting to server', 'error');
+        showInlineFeedback(authFeedback, 'Error connecting to server', 'error');
     }
 }
 
 async function handleLogin() {
+    clearInlineFeedback(authFeedback);
     const usernameInput = document.getElementById('auth-username');
     const passwordInput = document.getElementById('auth-password');
     const username = usernameInput.value;
@@ -1344,20 +2057,24 @@ async function handleLogin() {
         });
         const data = await res.json();
         if (data.success) {
+            clearInlineFeedback(authFeedback);
             saveAuthSession(data);
             usernameInput.value = '';
             passwordInput.value = '';
             const menu = document.getElementById('account-menu');
             if (menu) menu.classList.remove('show');
-            showMessage(`Welcome back, ${data.username}!`, 'success');
+            showMessage(`Welcome back, ${escapeHtml(data.username)}!`, 'success');
             refreshAllTimeLeaderboard();
             updateStatus();
         } else {
-            showMessage(data.error || 'Login failed', 'error');
+            const errMsg = data.error || 'Login failed';
+            showMessage(escapeHtml(errMsg), 'error');
+            showInlineFeedback(authFeedback, errMsg, 'error');
         }
     } catch (e) {
         console.error(e);
         showMessage('Error connecting to server', 'error');
+        showInlineFeedback(authFeedback, 'Error connecting to server', 'error');
     }
 }
 
@@ -1469,13 +2186,13 @@ function buildLeaderboardTableHTML(entries) {
     return html;
 }
 
-function renderAllTimeLeaderboardCard() {
-    const cardContainer = document.getElementById('alltime-leaderboard');
-    if (!cardContainer) return;
+function renderAllTimeLeaderboardModal() {
+    const modalList = document.getElementById('leaderboard-list');
+    if (!modalList) return;
     const sortSelect = document.getElementById('alltime-sort');
     const sortBy = sortSelect ? sortSelect.value : 'elo';
     const sorted = sortLeaderboardEntries(cachedAllTimeLeaderboard, sortBy);
-    setHTML(cardContainer, buildLeaderboardTableHTML(sorted));
+    setHTML(modalList, buildLeaderboardTableHTML(sorted));
 }
 
 async function refreshAllTimeLeaderboard() {
@@ -1497,11 +2214,9 @@ async function refreshAllTimeLeaderboard() {
             }
         }
 
-        renderAllTimeLeaderboardCard();
         const modal = document.getElementById('leaderboard-modal');
-        const modalList = document.getElementById('leaderboard-list');
-        if (modal && modal.style.display === 'flex' && modalList) {
-            modalList.innerHTML = buildLeaderboardTableHTML(sortLeaderboardEntries(cachedAllTimeLeaderboard, 'elo'));
+        if (modal && modal.style.display === 'flex') {
+            renderAllTimeLeaderboardModal();
         }
     } catch (e) {
         console.error('Error refreshing permanent leaderboard:', e);
@@ -1515,7 +2230,7 @@ async function openLeaderboard() {
     modal.style.display = 'flex';
 
     await refreshAllTimeLeaderboard();
-    list.innerHTML = buildLeaderboardTableHTML(sortLeaderboardEntries(cachedAllTimeLeaderboard, 'elo'));
+    renderAllTimeLeaderboardModal();
 }
 
 function closeLeaderboard() {
@@ -1524,10 +2239,645 @@ function closeLeaderboard() {
 
 const allTimeSortSelect = document.getElementById('alltime-sort');
 if (allTimeSortSelect) {
-    allTimeSortSelect.addEventListener('change', renderAllTimeLeaderboardCard);
+    allTimeSortSelect.addEventListener('change', renderAllTimeLeaderboardModal);
 }
 
 updateAuthUI();
+restoreSavedFormSetup();
 syncCurrentAccount();
 refreshAllTimeLeaderboard();
 setInterval(refreshAllTimeLeaderboard, 10000);
+
+// ================= Getting Started Guide & Interactive Guided Tutorial =================
+
+const GS_HIDDEN_KEY = 'tat1_getting_started_hidden';
+const TUTORIAL_DONE_KEY = 'tat1_tutorial_completed';
+
+let tutorialActive = false;
+let tutorialStepIndex = 0;
+let tutorialAutoAdvanceTimer = null;
+let tutorialRafId = null;
+let tutorialPostScrollTimer = null;
+let tutorialStatusOverride = null;
+
+function isHumanRegistered() {
+    if (!myPlayerName) return false;
+    return currentPlayers.some(p => p.name && p.name.toLowerCase() === myPlayerName.toLowerCase());
+}
+
+function initGettingStartedVisibility() {
+    const card = document.getElementById('getting-started-card');
+    const restoreWrap = document.getElementById('gs-restore-wrap');
+    if (!card || !restoreWrap) return;
+    const isHidden = localStorage.getItem(GS_HIDDEN_KEY) === 'true';
+    card.style.display = isHidden ? 'none' : '';
+    restoreWrap.style.display = isHidden ? 'flex' : 'none';
+}
+
+window.dismissGettingStarted = () => {
+    const card = document.getElementById('getting-started-card');
+    const restoreWrap = document.getElementById('gs-restore-wrap');
+    if (card) card.style.display = 'none';
+    if (restoreWrap) restoreWrap.style.display = 'flex';
+    localStorage.setItem(GS_HIDDEN_KEY, 'true');
+};
+
+window.restoreGettingStarted = () => {
+    const card = document.getElementById('getting-started-card');
+    const restoreWrap = document.getElementById('gs-restore-wrap');
+    if (card) card.style.display = '';
+    if (restoreWrap) restoreWrap.style.display = 'none';
+    localStorage.setItem(GS_HIDDEN_KEY, 'false');
+    updateGettingStartedChecklist();
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+};
+
+window.focusDashboardSection = (cardId, inputSelector) => {
+    const card = document.getElementById(cardId);
+    if (!card) return;
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    card.classList.add('tutorial-pulse-focus');
+    setTimeout(() => {
+        if (!tutorialActive || !card.classList.contains('tutorial-spotlight')) {
+            card.classList.remove('tutorial-pulse-focus');
+        }
+    }, 1600);
+    if (inputSelector) {
+        const target = card.querySelector(inputSelector);
+        if (target && !target.disabled && !target.readOnly) {
+            setTimeout(() => {
+                try { target.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+            }, 350);
+        }
+    }
+};
+
+window.openHowToModal = () => {
+    const modal = document.getElementById('howto-modal');
+    if (modal) modal.style.display = 'flex';
+};
+
+window.closeHowToModal = () => {
+    const modal = document.getElementById('howto-modal');
+    if (modal) modal.style.display = 'none';
+};
+
+function setElementTextIfChanged(id, text) {
+    const el = document.getElementById(id);
+    if (el && el.textContent !== text) {
+        el.textContent = text;
+    }
+}
+
+function updateGettingStartedChecklist() {
+    const step1Done = isHumanRegistered();
+    const step2Done = currentPlayers.length >= 2;
+    const isRunning = Boolean(latestStatusData && latestStatusData.isRunning);
+    const isFinished = !isRunning && Boolean(latestStatusData && latestStatusData.startTime && latestStatusData.durationLimit > 0);
+    const offersCount = (latestStatusData && Array.isArray(latestStatusData.offers)) ? latestStatusData.offers.length : 0;
+    const step3Done = isRunning;
+    const step4Done = isRunning && (latestActiveGamesCount > 0 || offersCount > 0);
+
+    setElementTextIfChanged('gs-status-1', step1Done ? `✓ ${myPlayerName}` : 'To Do');
+    setElementTextIfChanged('gs-status-2', step2Done ? `✓ ${currentPlayers.length} Players` : `${currentPlayers.length} / 2 Players`);
+    setElementTextIfChanged('gs-status-3', step3Done ? '✓ Running' : (isFinished ? 'Finished' : 'Not Started'));
+    setElementTextIfChanged(
+        'gs-status-4',
+        step4Done
+            ? (latestActiveGamesCount > 0 ? `✓ ${latestActiveGamesCount} Active` : `✓ ${offersCount} Offer${offersCount === 1 ? '' : 's'}`)
+            : 'Waiting'
+    );
+
+    const states = [step1Done, step2Done, step3Done, step4Done];
+    const firstIncomplete = states.findIndex(done => !done);
+
+    states.forEach((done, idx) => {
+        const stepEl = document.getElementById(`gs-step-${idx + 1}`);
+        if (!stepEl) return;
+        stepEl.classList.toggle('done', done);
+        stepEl.classList.toggle('current', !done && idx === firstIncomplete);
+    });
+}
+
+function clearTutorialAutoAdvance() {
+    if (tutorialAutoAdvanceTimer) {
+        clearTimeout(tutorialAutoAdvanceTimer);
+        tutorialAutoAdvanceTimer = null;
+    }
+    tutorialStatusOverride = null;
+}
+
+function setTutorialStatusOverride(text, cssClass = 'status-ready') {
+    tutorialStatusOverride = { text, cssClass };
+    const statusEl = document.getElementById('tutorial-live-status');
+    if (statusEl) {
+        statusEl.textContent = text;
+        statusEl.className = `tutorial-live-status ${cssClass}`;
+    }
+}
+
+function scheduleTutorialAutoAdvance(expectedFromStep, nextStep, delayMs = 700) {
+    if (tutorialAutoAdvanceTimer) clearTimeout(tutorialAutoAdvanceTimer);
+    tutorialAutoAdvanceTimer = setTimeout(() => {
+        tutorialAutoAdvanceTimer = null;
+        tutorialStatusOverride = null;
+        if (tutorialActive && tutorialStepIndex === expectedFromStep) {
+            goToTutorialStep(nextStep);
+        }
+    }, delayMs);
+}
+
+function clearTutorialHighlights() {
+    document.querySelectorAll('.tutorial-spotlight').forEach(el => el.classList.remove('tutorial-spotlight'));
+    document.querySelectorAll('.tutorial-pulse-focus').forEach(el => el.classList.remove('tutorial-pulse-focus'));
+}
+
+function getTutorialSteps() {
+    const humanReg = isHumanRegistered();
+    const playerCount = currentPlayers.length;
+    const isRunning = Boolean(latestStatusData && latestStatusData.isRunning);
+    const offers = (latestStatusData && Array.isArray(latestStatusData.offers)) ? latestStatusData.offers : [];
+
+    const acceptableOffers = offers.filter(o => {
+        if (!humanReg || o.player === myPlayerName) return false;
+        return !o.targets || o.targets.length === 0 || o.targets.includes('Any') || o.targets.includes(myPlayerName);
+    });
+    const myPostedOffer = humanReg ? offers.find(o => o.player === myPlayerName) : null;
+
+    return [
+        {
+            title: 'Register Yourself',
+            spotlightIds: ['register-card'],
+            focusSelectors: humanReg ? [] : (isComputerCheckbox && isComputerCheckbox.checked ? ['#is-computer'] : ['#player-name', '#register-form button[type="submit"]']),
+            bodyHtml: `
+                <ul>
+                    <li>Enter your name in <strong>Player Name</strong>.</li>
+                    <li>Keep <strong>Computer Player</strong> unchecked for yourself (we'll add AI bots in Step 2).</li>
+                    <li>Click <strong>Register</strong>. Tip: log in via <strong>Account 👤</strong> to save permanent Elo across TAT &amp; TAT 2!</li>
+                </ul>
+            `,
+            status: humanReg
+                ? { text: `✅ Registered as ${myPlayerName}! Click Next Step → to add opponents.`, cls: 'status-ready' }
+                : (isComputerCheckbox && isComputerCheckbox.checked
+                    ? { text: '⚠️ Uncheck "Computer Player" first to register yourself as a human (we\'ll add AI bots in Step 2!).', cls: 'status-warn' }
+                    : { text: '👉 Type your name in Player Name and click Register.', cls: 'status-waiting' }),
+            nextLabel: humanReg ? 'Next Step →' : 'Skip (Bots Only) →',
+            nextDisabled: false,
+            isComplete: humanReg
+        },
+        {
+            title: 'Add Opponents (2+ Players Needed)',
+            spotlightIds: ['register-card'],
+            focusSelectors: playerCount < 2 ? ['#default-register-btn', '.computer-player-row'] : [],
+            bodyHtml: `
+                <p>A tournament needs at least <strong>2 players</strong>. Choose any mix:</p>
+                <ol>
+                    <li><strong>1-Click AI Pack:</strong> Click <strong>Default Register</strong> to add 6 starter bots (<code>cpu -1</code> to <code>cpu 2</code>).</li>
+                    <li><strong>Custom AI Bot:</strong> Check <strong>Computer Player</strong>, pick a difficulty (Level -1 to 20), enter a bot name, and click <strong>Register</strong>.</li>
+                    <li><strong>Friends:</strong> Have friends open this page on their devices and register.</li>
+                </ol>
+            `,
+            status: playerCount < 2
+                ? { text: `⏳ ${playerCount} / 2 minimum players registered — add at least ${2 - playerCount} more!`, cls: 'status-waiting' }
+                : { text: `✅ ${playerCount} players registered! Add more bots if you'd like, or click Next Step →`, cls: 'status-ready' },
+            nextLabel: 'Next: Start Settings →',
+            nextDisabled: playerCount < 2,
+            isComplete: playerCount >= 2
+        },
+        {
+            title: 'Configure & Start the Tournament',
+            spotlightIds: ['start-card'],
+            focusSelectors: isRunning ? [] : ['#duration-minutes', '#start-form button[type="submit"]'],
+            bodyHtml: `
+                <ol>
+                    <li>Set <strong>Hours</strong> &amp; <strong>Minutes</strong> for the total tournament clock (default <strong>30 Minutes</strong> is great for multiple games).</li>
+                    <li>Keep <strong>Allow Variants</strong> checked for bonus-point variants (Chess 960, Kung Fu, Crazyhouse, King of the Hill, Atomic), or uncheck any to exclude.</li>
+                    <li>Click the green <strong>Start Tournament</strong> button!</li>
+                </ol>
+            `,
+            status: isRunning
+                ? { text: `🎉 Tournament is LIVE (${formatTime(latestStatusData.remainingTime)} left)! Click Next Step →`, cls: 'status-ready' }
+                : { text: '👉 Click the green "Start Tournament" button when your settings look good.', cls: 'status-waiting' },
+            nextLabel: 'Next: Play a Game →',
+            nextDisabled: !isRunning,
+            isComplete: isRunning
+        },
+        {
+            title: 'Two Ways to Start a Game: Make or Take an Offer',
+            spotlightIds: ['create-offer-card', 'open-offers-card'],
+            wideTopCoach: true,
+            focusSelectors: acceptableOffers.length > 0 ? ['#create-offer-form button[type="submit"]', '#open-offers .btn-success'] : ['#create-offer-form button[type="submit"]'],
+            bodyHtml: `
+                <p>Before your first game begins, note there are <strong>two ways</strong> games can start (either one opens your chess board automatically):</p>
+                <div class="tutorial-dual-options">
+                    <div class="tutorial-option-card">
+                        <strong class="option-heading">✍️ Option 1: Make an Offer (Left Card ↓)</strong>
+                        Pick a <strong>Time Control</strong>, <strong>Increment</strong>, <strong>Variant</strong>, and <strong>Target Players</strong> in <strong>Create Game Offer</strong>, then click <strong>Post Offer</strong> to challenge others.
+                    </div>
+                    <div class="tutorial-option-card">
+                        <strong class="option-heading">📢 Option 2: Take an Offer (Right Card ↓)</strong>
+                        Browse open challenges in <strong>Open Offers</strong> — humans get a <strong>10s priority head start</strong> before bots can accept! Click <strong>Accept as &lt;Name&gt;</strong> to jump right in.
+                    </div>
+                </div>
+            `,
+            status: (() => {
+                if (myPostedOffer) {
+                    return { text: '⏳ Option 1 active: Your offer is posted! Waiting for an opponent to accept (or click Next for scoring tips).', cls: 'status-ready' };
+                }
+                if (acceptableOffers.length > 0) {
+                    return { text: `✅ Both options ready! Post a custom offer on the left, OR click "Accept as ${myPlayerName}" on ${acceptableOffers.length} open offer${acceptableOffers.length === 1 ? '' : 's'} on the right (or click Next for scoring tips first).`, cls: 'status-ready' };
+                }
+                if (offers.length > 0) {
+                    return { text: `📢 ${offers.length} active offer${offers.length === 1 ? '' : 's'} posted — register as a human to make or take offers, or click Next for scoring tips.`, cls: 'status-waiting' };
+                }
+                if (isRunning) {
+                    return { text: '💡 Both options unlocked! Post your own offer on the left now, or wait a couple seconds for bot offers to appear on the right.', cls: 'status-waiting' };
+                }
+                return { text: '👉 Once the tournament starts, use Create Game Offer (left) to make offers or Open Offers (right) to take offers.', cls: 'status-waiting' };
+            })(),
+            nextLabel: 'Next: Scoring & Tips →',
+            nextDisabled: false,
+            isComplete: isRunning && (latestActiveGamesCount > 0 || offers.length > 0)
+        },
+        {
+            title: 'Standings, Scoring & Controls',
+            spotlightIds: ['standings-card'],
+            wideTopCoach: true,
+            focusSelectors: [],
+            bodyHtml: `
+                <ul>
+                    <li><strong>🏆 Time Attack Scoring:</strong> Wins earn <strong>3× game duration</strong> (plus underdog, top-opponent, duration, and variant multipliers); draws earn <strong>1×</strong>.</li>
+                    <li><strong>⏱️ Beat the Clock:</strong> Play as many games as you can! At <strong>00:00</strong>, unfinished games go to whoever has more time left on their game clock.</li>
+                    <li><strong>👀 Spectate &amp; Reset:</strong> Click any match in <strong>Games in Progress</strong> to spectate. Use <strong>Clear Scores</strong> (keeps players) or <strong>Reset Tournament</strong> (clears players) between tournaments.</li>
+                </ul>
+            `,
+            status: { text: "🚀 You're ready to compete — good luck!", cls: 'status-ready' },
+            nextLabel: '🎉 Finish Tutorial',
+            nextDisabled: false,
+            isComplete: true
+        }
+    ];
+}
+
+function renderTutorialDots(steps) {
+    const dotsEl = document.getElementById('tutorial-step-dots');
+    if (!dotsEl) return;
+    dotsEl.innerHTML = steps.map((step, idx) => {
+        const classes = ['tutorial-dot'];
+        if (idx === tutorialStepIndex) classes.push('active');
+        else if (step.isComplete) classes.push('done');
+        return `<button type="button" class="${classes.join(' ')}" role="tab" aria-selected="${idx === tutorialStepIndex}" aria-label="Go to step ${idx + 1}: ${escapeHtml(step.title)}" onclick="goToTutorialStep(${idx})"></button>`;
+    }).join('');
+}
+
+function renderTutorialHelperRow() {
+    const helperRow = document.getElementById('tutorial-helper-row');
+    if (!helperRow) return;
+    const buttons = [];
+
+    if (tutorialStepIndex === 0) {
+        if (latestStatusData && latestStatusData.isRunning) {
+            buttons.push(`<button type="button" class="tutorial-helper-link" onclick="goToTutorialStep(3)">Jump to Step 4 (Join a Match) →</button>`);
+        } else if (isHumanRegistered() && currentPlayers.length >= 2) {
+            buttons.push(`<button type="button" class="tutorial-helper-link" onclick="goToTutorialStep(2)">Jump to Step 3 (Start Tournament) →</button>`);
+        }
+        if (currentPlayers.length > 0 || (latestStatusData && latestStatusData.isRunning)) {
+            buttons.push(`<button type="button" class="tutorial-helper-link" onclick="if(resetBtn) resetBtn.click()">Want a blank slate? Reset Tournament</button>`);
+        }
+    }
+
+    const html = buttons.join('');
+    if (helperRow._lastHtml !== html) {
+        helperRow.innerHTML = html;
+        helperRow._lastHtml = html;
+    }
+}
+
+function positionTutorialCoach() {
+    if (!tutorialActive) return;
+    const coachEl = document.getElementById('tutorial-coach');
+    if (!coachEl || coachEl.style.display === 'none') return;
+
+    const spotlights = Array.from(document.querySelectorAll('.card.tutorial-spotlight'))
+        .filter(el => el.offsetParent !== null);
+    const steps = getTutorialSteps();
+    const step = steps[tutorialStepIndex];
+
+    if (window.innerWidth < 900 || spotlights.length === 0) {
+        coachEl.classList.remove('coach-wide-top');
+        document.body.classList.remove('tutorial-active-top');
+        coachEl.classList.add('docked-mobile');
+        document.body.classList.add('tutorial-active-docked');
+        coachEl.style.left = '';
+        coachEl.style.top = '';
+        return;
+    }
+
+    if (step && step.wideTopCoach) {
+        coachEl.classList.remove('docked-mobile');
+        document.body.classList.remove('tutorial-active-docked');
+        coachEl.classList.add('coach-wide-top');
+        document.body.classList.add('tutorial-active-top');
+        coachEl.style.left = '';
+        coachEl.style.top = '';
+        return;
+    }
+
+    // Temporarily clear docked / wide-top classes so we measure floating desktop dimensions
+    coachEl.classList.remove('docked-mobile');
+    coachEl.classList.remove('coach-wide-top');
+    document.body.classList.remove('tutorial-active-docked');
+    document.body.classList.remove('tutorial-active-top');
+
+    const target = spotlights.reduce((acc, el) => {
+        const r = el.getBoundingClientRect();
+        return {
+            top: Math.min(acc.top, r.top),
+            left: Math.min(acc.left, r.left),
+            right: Math.max(acc.right, r.right),
+            bottom: Math.max(acc.bottom, r.bottom)
+        };
+    }, { top: Infinity, left: Infinity, right: -Infinity, bottom: -Infinity });
+
+    const coachRect = coachEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const gap = 20;
+    const margin = 16;
+    const clamp = (val, min, max) => Math.max(min, Math.min(max, val));
+
+    let placed = null;
+
+    // 1. Right of target
+    if (target.right + gap + coachRect.width <= vw - margin) {
+        placed = {
+            left: target.right + gap,
+            top: clamp(target.top, margin, Math.max(margin, vh - coachRect.height - margin))
+        };
+    }
+    // 2. Left of target
+    else if (target.left - gap - coachRect.width >= margin) {
+        placed = {
+            left: target.left - gap - coachRect.width,
+            top: clamp(target.top, margin, Math.max(margin, vh - coachRect.height - margin))
+        };
+    }
+    // 3. Above target
+    else if (target.top - gap - coachRect.height >= margin) {
+        placed = {
+            left: clamp(target.left, margin, Math.max(margin, vw - coachRect.width - margin)),
+            top: target.top - gap - coachRect.height
+        };
+    }
+    // 4. Below target
+    else if (target.bottom + gap + coachRect.height <= vh - margin) {
+        placed = {
+            left: clamp(target.left, margin, Math.max(margin, vw - coachRect.width - margin)),
+            top: target.bottom + gap
+        };
+    }
+
+    if (placed) {
+        coachEl.style.left = `${Math.round(placed.left)}px`;
+        coachEl.style.top = `${Math.round(placed.top)}px`;
+    } else {
+        // Fallback: dock cleanly at bottom so coach never overlaps highlighted card inputs
+        coachEl.classList.add('docked-mobile');
+        document.body.classList.add('tutorial-active-docked');
+        coachEl.style.left = '';
+        coachEl.style.top = '';
+    }
+}
+
+function scheduleTutorialPosition() {
+    if (!tutorialActive) return;
+    if (tutorialRafId) return;
+    tutorialRafId = requestAnimationFrame(() => {
+        tutorialRafId = null;
+        positionTutorialCoach();
+    });
+}
+
+function applyTutorialVisuals(step, shouldScroll = false) {
+    clearTutorialHighlights();
+    const firstCard = step.spotlightIds.map(id => document.getElementById(id)).find(Boolean);
+    step.spotlightIds.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.add('tutorial-spotlight');
+    });
+    (step.focusSelectors || []).forEach(sel => {
+        const el = document.querySelector(sel);
+        if (el) el.classList.add('tutorial-pulse-focus');
+    });
+    if (shouldScroll && firstCard) {
+        if (window.innerWidth < 900) {
+            const r = firstCard.getBoundingClientRect();
+            window.scrollTo({ top: Math.max(0, window.scrollY + r.top - 20), behavior: 'smooth' });
+        } else if (step.wideTopCoach) {
+            const coachEl = document.getElementById('tutorial-coach');
+            const coachBottom = coachEl ? coachEl.getBoundingClientRect().bottom : 220;
+            const desiredTop = coachBottom + 22;
+            const r = firstCard.getBoundingClientRect();
+            window.scrollTo({ top: Math.max(0, window.scrollY + r.top - desiredTop), behavior: 'smooth' });
+        } else {
+            firstCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        if (tutorialPostScrollTimer) clearTimeout(tutorialPostScrollTimer);
+        tutorialPostScrollTimer = setTimeout(() => {
+            tutorialPostScrollTimer = null;
+            positionTutorialCoach();
+        }, 350);
+    }
+}
+
+function syncGuidedTutorialState(options = {}) {
+    if (!tutorialActive) return;
+    const steps = getTutorialSteps();
+    const step = steps[tutorialStepIndex];
+    if (!step) return;
+
+    setElementTextIfChanged('tutorial-step-badge', `Step ${tutorialStepIndex + 1} of ${steps.length}`);
+    setElementTextIfChanged('tutorial-step-title', step.title);
+
+    const bodyEl = document.getElementById('tutorial-step-body');
+    if (bodyEl && bodyEl._lastHtml !== step.bodyHtml) {
+        bodyEl.innerHTML = step.bodyHtml;
+        bodyEl._lastHtml = step.bodyHtml;
+    }
+
+    const statusEl = document.getElementById('tutorial-live-status');
+    if (statusEl && !tutorialStatusOverride) {
+        if (statusEl.textContent !== step.status.text) {
+            statusEl.textContent = step.status.text;
+        }
+        const desiredClass = `tutorial-live-status ${step.status.cls}`;
+        if (statusEl.className !== desiredClass) {
+            statusEl.className = desiredClass;
+        }
+    }
+
+    renderTutorialDots(steps);
+    renderTutorialHelperRow();
+
+    const prevBtn = document.getElementById('tutorial-prev-btn');
+    const nextBtn = document.getElementById('tutorial-next-btn');
+    if (prevBtn) prevBtn.disabled = tutorialStepIndex === 0;
+    if (nextBtn) {
+        nextBtn.textContent = step.nextLabel;
+        nextBtn.disabled = Boolean(step.nextDisabled);
+    }
+
+    positionTutorialCoach();
+    applyTutorialVisuals(step, Boolean(options.shouldScroll));
+    positionTutorialCoach();
+}
+
+window.goToTutorialStep = (index) => {
+    clearTutorialAutoAdvance();
+    const total = getTutorialSteps().length;
+    tutorialStepIndex = Math.max(0, Math.min(total - 1, index));
+    syncGuidedTutorialState({ shouldScroll: true });
+};
+
+window.startGuidedTutorial = (startIndex = 0) => {
+    clearTutorialAutoAdvance();
+    tutorialActive = true;
+    tutorialStepIndex = Math.max(0, Math.min(getTutorialSteps().length - 1, startIndex));
+
+    const backdrop = document.getElementById('tutorial-backdrop');
+    const coach = document.getElementById('tutorial-coach');
+    if (backdrop) backdrop.style.display = 'block';
+    if (coach) coach.style.display = 'flex';
+    document.body.classList.add('tutorial-active');
+
+    window.addEventListener('scroll', scheduleTutorialPosition, { passive: true });
+    window.addEventListener('resize', scheduleTutorialPosition, { passive: true });
+
+    syncGuidedTutorialState({ shouldScroll: true });
+};
+
+window.nextTutorialStep = () => {
+    clearTutorialAutoAdvance();
+    const total = getTutorialSteps().length;
+    if (tutorialStepIndex >= total - 1) {
+        endGuidedTutorial(true);
+        showMessage('🎉 Tutorial complete! Have fun in the tournament!', 'success');
+        return;
+    }
+    goToTutorialStep(tutorialStepIndex + 1);
+};
+
+window.prevTutorialStep = () => {
+    clearTutorialAutoAdvance();
+    if (tutorialStepIndex > 0) {
+        goToTutorialStep(tutorialStepIndex - 1);
+    }
+};
+
+window.endGuidedTutorial = (markCompleted = false) => {
+    clearTutorialAutoAdvance();
+    if (tutorialPostScrollTimer) {
+        clearTimeout(tutorialPostScrollTimer);
+        tutorialPostScrollTimer = null;
+    }
+    if (tutorialRafId) {
+        cancelAnimationFrame(tutorialRafId);
+        tutorialRafId = null;
+    }
+    tutorialActive = false;
+    clearTutorialHighlights();
+
+    const backdrop = document.getElementById('tutorial-backdrop');
+    const coach = document.getElementById('tutorial-coach');
+    if (backdrop) backdrop.style.display = 'none';
+    if (coach) {
+        coach.style.display = 'none';
+        coach.classList.remove('docked-mobile');
+        coach.classList.remove('coach-wide-top');
+    }
+    document.body.classList.remove('tutorial-active-docked');
+    document.body.classList.remove('tutorial-active-top');
+    document.body.classList.remove('tutorial-active');
+
+    window.removeEventListener('scroll', scheduleTutorialPosition);
+    window.removeEventListener('resize', scheduleTutorialPosition);
+
+    if (markCompleted) {
+        localStorage.setItem(TUTORIAL_DONE_KEY, 'true');
+    }
+};
+
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const howtoModal = document.getElementById('howto-modal');
+    if (howtoModal && howtoModal.style.display === 'flex') {
+        closeHowToModal();
+    } else if (celebrationModal && celebrationModal.classList.contains('show')) {
+        closeCelebration();
+    } else if (tutorialActive) {
+        endGuidedTutorial(false);
+    }
+});
+
+const GENERAL_INFO_COLLAPSED_KEY = 'tat1_general_info_collapsed';
+
+function setGeneralInfoCollapsed(collapsed) {
+    const body = document.getElementById('general-info-body');
+    const toggleBtn = document.getElementById('general-info-toggle-btn');
+    if (body) {
+        body.classList.toggle('collapsed', collapsed);
+    }
+    if (toggleBtn) {
+        toggleBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+        toggleBtn.textContent = collapsed ? 'Expand ▼' : 'Collapse ▲';
+    }
+    try {
+        localStorage.setItem(GENERAL_INFO_COLLAPSED_KEY, collapsed ? 'true' : 'false');
+    } catch (e) { /* ignore storage errors */ }
+}
+
+function initGeneralInfoState() {
+    let collapsed = false;
+    try {
+        collapsed = localStorage.getItem(GENERAL_INFO_COLLAPSED_KEY) === 'true';
+    } catch (e) { /* ignore storage errors */ }
+    setGeneralInfoCollapsed(collapsed);
+}
+
+window.toggleGeneralInfo = () => {
+    const body = document.getElementById('general-info-body');
+    const isCollapsed = body ? body.classList.contains('collapsed') : false;
+    setGeneralInfoCollapsed(!isCollapsed);
+};
+
+window.scrollToGeneralInfo = (variantKey) => {
+    const section = document.getElementById('general-info-card');
+    if (!section) return;
+    setGeneralInfoCollapsed(false);
+
+    const variantCard = variantKey ? document.getElementById(`variant-info-${variantKey}`) : null;
+    if (variantCard) {
+        variantCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        variantCard.classList.remove('variant-card-highlight');
+        void variantCard.offsetWidth;
+        variantCard.classList.add('variant-card-highlight');
+        setTimeout(() => {
+            variantCard.classList.remove('variant-card-highlight');
+        }, 1800);
+    } else {
+        section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        section.classList.remove('tutorial-pulse-focus');
+        void section.offsetWidth;
+        section.classList.add('tutorial-pulse-focus');
+        setTimeout(() => {
+            if (!tutorialActive || !section.classList.contains('tutorial-spotlight')) {
+                section.classList.remove('tutorial-pulse-focus');
+            }
+        }, 1800);
+    }
+};
+
+initGettingStartedVisibility();
+initGeneralInfoState();
+syncOfferVariantControls();
+updateGettingStartedChecklist();

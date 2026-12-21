@@ -11,6 +11,8 @@ class Tournament {
         this.gamesCompleted = 0;
         this.resultsRecorded = false;
         this.onGameResultRecorded = null;
+        this.lastRoster = [];
+        this.lastConfig = null;
     }
 
     registerPlayer(name, isComputer = false, level = null, browserId = null, clientIP = null, initialElo = null) {
@@ -275,6 +277,31 @@ class Tournament {
     }
 
     reset() {
+        if (this.players.length > 0) {
+            this.lastRoster = this.players.map(p => ({
+                name: p.getName(),
+                isComputer: p.isComputerPlayer(),
+                level: p.getLevel(),
+                browserId: p.browserId || null,
+                clientIP: p.clientIP || null,
+                elo: p.getElo()
+            }));
+        }
+        if (this.durationLimit > 0) {
+            this.lastConfig = {
+                durationLimit: this.durationLimit,
+                allowVariants: this.allowVariants,
+                allowedVariants: Array.isArray(this.allowedVariants)
+                    ? [...this.allowedVariants]
+                    : ['standard', 'freestyle', 'kungfu', 'crazyhouse', 'kingofthehill', 'atomic']
+            };
+        }
+
+        // Destroy CPU engines to prevent worker leaks / OOMs
+        this.players.forEach(p => {
+            if (typeof p.destroyEngine === 'function') p.destroyEngine();
+        });
+
         this.players = [];
         
         this.isRunning = false;
@@ -284,7 +311,70 @@ class Tournament {
         this.resultsRecorded = false;
         this.allowVariants = true;
         this.allowedVariants = ['standard', 'freestyle', 'kungfu', 'crazyhouse', 'kingofthehill', 'atomic'];
-        console.log('Tournament reset (players cleared).');
+        console.log('Tournament reset (players cleared, last roster saved).');
+    }
+
+    updateTournament(durationMillis, allowVariants, allowedVariants) {
+        if (!this.checkIsRunning()) {
+            return { success: false, error: 'Tournament is not running' };
+        }
+
+        if (durationMillis > 0 && durationMillis !== this.durationLimit) {
+            const elapsed = Date.now() - this.startTime;
+            if (durationMillis <= elapsed) {
+                return {
+                    success: false,
+                    error: `New duration must exceed elapsed time (${Math.ceil(elapsed / 60000)}m). Use the +5m / +15m buttons to add more time.`
+                };
+            }
+            this.durationLimit = durationMillis;
+        }
+
+        this.allowVariants = allowVariants;
+        this.allowedVariants = allowedVariants;
+        return {
+            success: true,
+            remainingTime: this.getRemainingTime(),
+            durationLimit: this.durationLimit
+        };
+    }
+
+    extendTournament(addDurationMs) {
+        if (!Number.isFinite(addDurationMs) || addDurationMs <= 0) {
+            return { success: false, error: 'Valid positive duration required' };
+        }
+        if (this.players.length < 2) {
+            return { success: false, error: 'Need at least 2 players' };
+        }
+
+        if (this.checkIsRunning()) {
+            this.durationLimit += addDurationMs;
+            return {
+                success: true,
+                resumed: false,
+                remainingTime: this.getRemainingTime(),
+                durationLimit: this.durationLimit
+            };
+        }
+
+        if (!this.isRunning && this.startTime && this.durationLimit > 0) {
+            const priorDuration = Math.max(0, Number(this.durationLimit) || 0);
+            this.durationLimit = priorDuration + addDurationMs;
+            this.startTime = Date.now() - priorDuration;
+            this.isRunning = true;
+            const anyScore = this.players.some(p => (p.getScore() || 0) > 0);
+            if (!this.gamesCompleted && !anyScore) {
+                this.resultsRecorded = false;
+            }
+            return {
+                success: true,
+                resumed: true,
+                remainingTime: this.getRemainingTime(),
+                durationLimit: this.durationLimit
+            };
+        }
+
+        return { success: false, error: 'Start a tournament first before extending time' };
     }
     toJSON() {
         return {
@@ -295,7 +385,9 @@ class Tournament {
             gamesCompleted: this.gamesCompleted || 0,
             resultsRecorded: Boolean(this.resultsRecorded),
             allowVariants: this.allowVariants,
-            allowedVariants: this.allowedVariants
+            allowedVariants: this.allowedVariants,
+            lastRoster: this.lastRoster || [],
+            lastConfig: this.lastConfig || null
         };
     }
 
@@ -313,6 +405,8 @@ class Tournament {
         tournament.resultsRecorded = Boolean(data.resultsRecorded);
         tournament.allowVariants = data.allowVariants;
         tournament.allowedVariants = data.allowedVariants;
+        tournament.lastRoster = Array.isArray(data.lastRoster) ? data.lastRoster : [];
+        tournament.lastConfig = data.lastConfig || null;
 
         return tournament;
     }

@@ -364,7 +364,7 @@ class AccountStore {
         const lower = cleanUsername.toLowerCase();
         const existing = await this.getUserByUsername(cleanUsername);
         if (existing) {
-            return { success: false, error: 'Username already taken' };
+            return { success: false, error: `The username "${existing.username}" is already registered. Please log in or choose a different username.`, alreadyRegistered: true };
         }
 
         const now = Date.now();
@@ -393,7 +393,7 @@ class AccountStore {
                 await this.accountsCol.insertOne(accountDoc);
             } catch (err) {
                 if (err && err.code === 11000) {
-                    return { success: false, error: 'Username already taken' };
+                    return { success: false, error: `The username "${cleanUsername}" is already registered. Please log in or choose a different username.`, alreadyRegistered: true };
                 }
                 console.error('[AccountStore] signup DB error:', err);
                 return { success: false, error: 'Failed to create account' };

@@ -159,8 +159,7 @@ class GlobalAnalyzer {
         this.activeGames = null;
         this._interval = null;
         this.pendingEvals = new Set();
-        this.enginePool = require('./EnginePool');
-        console.log('[GLOBAL_ANALYZER] Initialized with EnginePool');
+        console.log('[GLOBAL_ANALYZER] Initialized');
     }
 
     setGamesMap(gamesMap) {
@@ -186,6 +185,7 @@ class GlobalAnalyzer {
                 }
             }
         }, 500);
+        if (this._interval.unref) this._interval.unref();
     }
 }
 

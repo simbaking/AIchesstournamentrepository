@@ -167,9 +167,26 @@ app.get('/api/admin/issues', (req, res) => {
     `);
 });
 
-// Serve static files with standard browser caching
+// Redirect /index.html to / so browsers always navigate to the canonical root URL
+app.get('/index.html', (req, res) => {
+    res.redirect(302, '/');
+});
+
+// Serve static files: never cache HTML/JS/CSS so updates apply immediately; cache media assets for 1 day
 app.use(express.static(path.join(__dirname, 'public'), {
-    maxAge: '1d' // Cache files for 1 day to improve load times
+    maxAge: '1d',
+    setHeaders: (res, filePath) => {
+        if (/\.html$/i.test(filePath)) {
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.setHeader('Content-Disposition', 'inline');
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+        }
+        if (/\.(html|js|css)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+        }
+    }
 }));
 
 // Global tournament instance
@@ -351,6 +368,11 @@ function createGame(player1Name, player2Name, timeControlMinutes, incrementSecon
 const STATE_FILE = path.join(__dirname, 'tournament_state.json');
 const STATE_BACKUP_FILE = path.join(__dirname, 'tournament_state.backup.json');
 const fs = require('fs');
+let stateLoaded = false;
+let saveStateInterval = null;
+let dbLoadFailed = false;
+let pendingSavePromise = Promise.resolve();
+let isShuttingDown = false;
 
 // Create backup of state file before saving new state
 function backupState() {
@@ -363,34 +385,60 @@ function backupState() {
     }
 }
 
-function saveState() {
-    try {
-        // Create backup before saving
-        backupState();
+function saveState({ force = false } = {}) {
+    if (!stateLoaded) return Promise.resolve();
+    if (force) dbLoadFailed = false;
 
-        const state = {
-            timestamp: Date.now(),
-            tournament: tournament.toJSON(),
-            activeGames: Array.from(activeGames.values()).map(g => g.toJSON()),
-            gameOffers: gameOffers
-        };
-        if (typeof tournamentStateCollection !== 'undefined' && tournamentStateCollection) {
-            tournamentStateCollection.updateOne({ _id: 'stateData_tat' }, { $set: { data: state } }, { upsert: true }).catch(err => console.error('[DB] Failed to save state', err));
-        } else {
-            fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
-        }
+    const state = {
+        timestamp: Date.now(),
+        tournament: tournament.toJSON(),
+        activeGames: Array.from(activeGames.values()).filter(g => !g.isGameOver).map(g => g.toJSON()),
+        gameOffers: gameOffers
+    };
+
+    try {
+        backupState();
+        fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
     } catch (err) {
-        console.error('Failed to save state:', err);
+        console.error('[STATE_SAVE] Failed to write local state file:', err.message);
     }
+
+    if (typeof tournamentStateCollection !== 'undefined' && tournamentStateCollection && !dbLoadFailed) {
+        pendingSavePromise = pendingSavePromise
+            .then(() => tournamentStateCollection.updateOne(
+                { _id: 'stateData_tat' },
+                { $set: { data: state } },
+                { upsert: true }
+            ))
+            .catch(err => console.error('[DB] Failed to save state', err));
+        return pendingSavePromise;
+    }
+
+    return Promise.resolve();
 }
 
 async function loadState() {
     try {
         let data;
         if (typeof tournamentStateCollection !== 'undefined' && tournamentStateCollection) {
-            let doc = await tournamentStateCollection.findOne({ _id: 'stateData_tat' });
-            if (!doc) doc = await tournamentStateCollection.findOne({ _id: 'stateData' });
-            if (doc && doc.data) data = doc.data;
+            const retryDelays = [400, 800];
+            for (let attempt = 1; attempt <= 3; attempt++) {
+                try {
+                    let doc = await tournamentStateCollection.findOne({ _id: 'stateData_tat' });
+                    if (!doc) doc = await tournamentStateCollection.findOne({ _id: 'stateData' });
+                    if (doc && doc.data) data = doc.data;
+                    dbLoadFailed = false;
+                    break;
+                } catch (err) {
+                    console.error(`[DB] loadState attempt ${attempt}/3 failed:`, err.message);
+                    if (attempt < 3) {
+                        await new Promise(resolve => setTimeout(resolve, retryDelays[attempt - 1]));
+                    } else {
+                        dbLoadFailed = true;
+                        console.error('[DB] All loadState attempts failed; skipping DB overwrites until a mutating action succeeds.');
+                    }
+                }
+            }
         }
         if (!data && fs.existsSync(STATE_FILE)) {
             data = JSON.parse(fs.readFileSync(STATE_FILE));
@@ -431,6 +479,15 @@ async function loadState() {
         tournament.resultsRecorded = Boolean(restoredTournament.resultsRecorded);
         tournament.allowVariants = restoredTournament.allowVariants;
         tournament.allowedVariants = restoredTournament.allowedVariants;
+        tournament.lastRoster = Array.isArray(restoredTournament.lastRoster) ? restoredTournament.lastRoster : [];
+        tournament.lastConfig = restoredTournament.lastConfig || null;
+
+        const expiredWhileDown = Boolean(
+            tournament.isRunning &&
+            tournament.startTime &&
+            tournament.durationLimit &&
+            (Date.now() - tournament.startTime >= tournament.durationLimit)
+        );
 
         // Sync restored human players' Elos with shared permanent AccountStore
         for (const p of tournament.players) {
@@ -452,7 +509,6 @@ async function loadState() {
         activeGames.clear();
         if (data.activeGames) {
             for (const gameData of data.activeGames) {
-                // Determine handleGameEnd (similar to createGame)
                 const handleGameEnd = (result) => {
                     console.log(`Game ${gameData.gameId} ended. Winner: ${result.winner}, Reason: ${result.reason}`);
                     const p1End = tournament.getPlayerByName(gameData.player1);
@@ -478,11 +534,14 @@ async function loadState() {
                     }
                 };
 
-                const game = ChessGame.fromJSON(gameData, handleGameEnd);
+                const p1 = tournament.getPlayerByName(gameData.player1);
+                const p2 = tournament.getPlayerByName(gameData.player2);
+                const game = ChessGame.fromJSON(gameData, handleGameEnd, {
+                    whiteEngine: p1 && p1.isComputerPlayer() ? p1.getEngine() : null,
+                    blackEngine: p2 && p2.isComputerPlayer() ? p2.getEngine() : null,
+                    deferStart: true
+                });
                 game.getTournamentTimeRemaining = () => tournament.getRemainingTime();
-
-                // Set Computer Player Instances (done inside fromJSON partially, but verify here?)
-                // fromJSON calls setPlayerType, which creates new ComputerPlayer instances.
 
                 if (game.isGameOver) {
                     // Do not add to activeGames or set players busy if game is already completed
@@ -492,32 +551,29 @@ async function loadState() {
 
                 activeGames.set(game.gameId, game);
 
-                // Re-bind players
-                const p1 = tournament.tournament ? tournament.getPlayerByName(game.player1) : tournament.getPlayerByName(game.player1);
-                const p2 = tournament.tournament ? tournament.getPlayerByName(game.player2) : tournament.getPlayerByName(game.player2);
-                if (p1) p1.setBusy(true, game.gameId);
-                if (p2) p2.setBusy(true, game.gameId);
+                if (!expiredWhileDown && tournament.isRunning) {
+                    if (p1) p1.setBusy(true, game.gameId);
+                    if (p2) p2.setBusy(true, game.gameId);
 
-                // Restart logic?
-                // If it was running?
-                // We should check if we need to restart engine loops?
-                // For KungFu, `startGame` starts loops. For stockfish, it schedules moves.
-                // We need `resumeGame`?
-                // `startGame` might be safe to call again if checks turn?
-
-                // If computers are involved, we need to kickstart them if needed.
-                const hasComputer = (game.whitePlayerType === 'computer' || game.blackPlayerType === 'computer');
-                if (hasComputer && !game.isGameOver) {
-                    console.log(`Resuming game ${game.gameId} (computers involved)`);
-                    game.startGame(); // Schedules next move or starts loop
+                    const hasComputer = (game.whitePlayerType === 'computer' || game.blackPlayerType === 'computer');
+                    if (hasComputer && !game.isGameOver) {
+                        console.log(`Resuming game ${game.gameId} (computers involved)`);
+                        game.startGame();
+                    }
                 }
             }
 
             if (data.activeGames.length > 0) {
-                // Update gameIdCounter
                 const maxId = Math.max(...data.activeGames.map(g => parseInt(g.gameId.replace('game_', ''))));
                 if (!isNaN(maxId)) gameIdCounter = maxId + 1;
             }
+        }
+
+        if (expiredWhileDown) {
+            console.log('[STATE_LOAD] Tournament expired while server was down; finalizing gracefully.');
+            finalizeExpiredTournament();
+        } else if (!tournament.isRunning) {
+            tournament.getPlayers().forEach(p => p.setBusy(false));
         }
 
         console.log('State loaded successfully.');
@@ -559,12 +615,64 @@ async function recordTournamentResults() {
     }
 }
 
-function restartMonitorsOnLoad() {
-// If tournament was running when we loaded state, restart the monitor intervals
-if (tournament.checkIsRunning()) {
-    console.log('[STARTUP] Tournament is running, starting monitor intervals...');
+function finalizeExpiredTournament() {
+    tournament.isRunning = false;
 
-    // Start tournament monitor
+    if (gameOffers.length > 0) {
+        const clearedOffers = gameOffers.length;
+        gameOffers.length = 0;
+        console.log(`Cleared ${clearedOffers} pending game offers`);
+    }
+
+    if (activeGames.size > 0) {
+        console.log('Tournament ended. Terminating all unfinished active games...');
+        for (const [gameId, game] of activeGames.entries()) {
+            if (!game.isGameOver) {
+                const usesClocks = !game.variantStrategy || game.variantStrategy.usesClocks();
+                const liveState = game.getState();
+                const whiteTime = liveState.whiteTimeRemaining;
+                const blackTime = liveState.blackTimeRemaining;
+                game.whiteTimeRemaining = whiteTime;
+                game.blackTimeRemaining = blackTime;
+                const winner = usesClocks ? (whiteTime > blackTime ? game.player1 : (blackTime > whiteTime ? game.player2 : null)) : null;
+
+                console.log(`Ending game ${gameId}: ${game.player1} (${whiteTime}ms) vs ${game.player2} (${blackTime}ms). Winner: ${winner || 'Draw'}`);
+                game.isGameOver = true;
+                game.winner = winner;
+                game.termination = 'tournament_timeout';
+                if (game.onGameOver) {
+                    game.onGameOver({ winner, reason: 'tournament_timeout' });
+                } else {
+                    if (game.cleanup) game.cleanup();
+                    setTimeout(() => {
+                        activeGames.delete(gameId);
+                        console.log(`Game ${gameId} removed from active games after delay`);
+                    }, 30000);
+                }
+            }
+        }
+    }
+
+    tournament.getPlayers().forEach(p => p.setBusy(false));
+    recordTournamentResults().catch(err => console.error('[TOURNAMENT_RESULTS] Error:', err));
+
+    if (tournamentMonitorInterval) {
+        clearInterval(tournamentMonitorInterval);
+        tournamentMonitorInterval = null;
+    }
+    if (autoMatchmakingInterval) {
+        clearInterval(autoMatchmakingInterval);
+        autoMatchmakingInterval = null;
+    }
+
+    saveState({ force: true });
+}
+
+function startTournamentMonitors() {
+    if (tournamentMonitorInterval) { clearInterval(tournamentMonitorInterval); tournamentMonitorInterval = null; }
+    if (autoMatchmakingInterval) { clearInterval(autoMatchmakingInterval); autoMatchmakingInterval = null; }
+    if (timeoutMonitorInterval) { clearInterval(timeoutMonitorInterval); timeoutMonitorInterval = null; }
+
     tournamentMonitorInterval = setInterval(() => {
         const isRunning = tournament.checkIsRunning();
         const remaining = tournament.getRemainingTime();
@@ -574,46 +682,10 @@ if (tournament.checkIsRunning()) {
         }
 
         if (!isRunning) {
-            if (gameOffers.length > 0) {
-                const clearedOffers = gameOffers.length;
-                gameOffers.length = 0;
-                console.log(`Cleared ${clearedOffers} pending game offers`);
-            }
-
-            if (activeGames.size > 0) {
-                console.log('Tournament ended. Terminating all active games...');
-                for (const [gameId, game] of activeGames.entries()) {
-                    if (!game.isGameOver) {
-                        const whiteTime = game.whiteTimeRemaining;
-                        const blackTime = game.blackTimeRemaining;
-                        let winner = whiteTime > blackTime ? game.player1 : (blackTime > whiteTime ? game.player2 : null);
-                        console.log(`Ending game ${gameId}: ${game.player1} vs ${game.player2}. Winner: ${winner || 'Draw'}`);
-                        game.isGameOver = true;
-                        game.winner = winner;
-                        if (game.onGameOver) game.onGameOver({ winner, reason: 'tournament_timeout' });
-                    }
-                    // Clean up game resources
-                    if (game.cleanup) game.cleanup();
-                }
-                // Clear all games immediately when tournament ends
-                activeGames.clear();
-                console.log('All active games cleared.');
-            }
-
-            tournament.getPlayers().forEach(p => p.setBusy(false));
-            recordTournamentResults().catch(err => console.error('[TOURNAMENT_RESULTS] Error:', err));
-            saveState();
-
-            clearInterval(tournamentMonitorInterval);
-            tournamentMonitorInterval = null;
-            if (autoMatchmakingInterval) {
-                clearInterval(autoMatchmakingInterval);
-                autoMatchmakingInterval = null;
-            }
+            finalizeExpiredTournament();
         }
     }, 1000);
 
-    // Start auto-matchmaking
     autoMatchmakingInterval = setInterval(() => {
         try {
             if (!tournament.checkIsRunning()) return;
@@ -641,7 +713,7 @@ if (tournament.checkIsRunning()) {
                 }
             }
 
-            // Find idle computers
+            // 1. Offer Creation Logic
             const idleComputers = players.filter(p =>
                 p.isComputerPlayer() &&
                 !p.isBusy() &&
@@ -654,7 +726,6 @@ if (tournament.checkIsRunning()) {
                 console.log(`[Matchmaking] ${idleComputers.length} idle computers, ${gameOffers.length} active offers, ${candidates.length} available players`);
             }
 
-            // Offer creation
             idleComputers.sort(() => Math.random() - 0.5);
             let newOffersCount = 0;
             const MAX_NEW_OFFERS = 3;
@@ -663,11 +734,8 @@ if (tournament.checkIsRunning()) {
                 if (newOffersCount >= MAX_NEW_OFFERS) break;
                 if (bot.isBusy()) continue;
 
-                // Increase offer creation rate from 30% to 50%
-                const shouldCreateOffer = Math.random() <= 0.5;
-                if (!shouldCreateOffer) {
-                    continue;
-                }
+                const shouldCreateOffer = Math.random() <= 0.3;
+                if (!shouldCreateOffer) continue;
 
                 const match = TournamentAI.findBestMatch(bot, candidates, remainingTime, tournament);
 
@@ -686,22 +754,17 @@ if (tournament.checkIsRunning()) {
                     console.log(`Auto-offer: ${bot.getName()} offering ${offer.timeControl}m+${offer.increment}s [${offer.variant}]`);
                     gameOffers.push(offer);
                     newOffersCount++;
-                } else {
-                    console.log(`[MATCHMAKING] ${bot.getName()} failed to find match - candidates: ${candidates.length}, remaining: ${remainingTime}ms`);
                 }
             }
 
-            // Offer acceptance
+            // 2. Offer Acceptance Logic
             const now = Date.now();
-
             if (gameOffers.length > 0) {
                 console.log(`[MATCHMAKING] Processing ${gameOffers.length} offers. Computers: ${players.filter(p => p.isComputerPlayer()).map(p => `${p.getName()}(busy=${p.isBusy()})`).join(', ')}`);
             }
 
-            // Iterate over a copy to safely modify the original array
-            const currentOffers1 = [...gameOffers];
-            for (const offer of currentOffers1) {
-                // Skip if already removed
+            const currentOffers = [...gameOffers];
+            for (const offer of currentOffers) {
                 if (!gameOffers.some(o => o.id === offer.id)) continue;
 
                 const offerAge = now - offer.timestamp;
@@ -712,7 +775,7 @@ if (tournament.checkIsRunning()) {
 
                 const creator = tournament.getPlayerByName(offer.player);
                 if (!creator || creator.isBusy()) {
-                    console.log(`[MATCHMAKING] Removing offer ${offer.id}: creator busy`);
+                    console.log(`[MATCHMAKING] Removing offer ${offer.id}: creator ${offer.player} is busy or not found`);
                     gameOffers = gameOffers.filter(o => o.id !== offer.id);
                     continue;
                 }
@@ -725,22 +788,22 @@ if (tournament.checkIsRunning()) {
                     return true;
                 });
 
-                console.log(`[MATCHMAKING] Offer ${offer.id} from ${offer.player}: ${validBots.length} valid bots`);
+                if (Math.random() < 0.1) {
+                    console.log(`[MATCHMAKING] Offer ${offer.id} from ${offer.player}: ${validBots.length} valid bots`);
+                }
 
                 if (validBots.length > 0) {
                     validBots.sort(() => Math.random() - 0.5);
                     const ai = new TournamentAI(tournament);
 
                     for (const bot of validBots) {
-                        if (bot.isBusy()) continue; // extra safety check
+                        if (bot.isBusy()) continue;
                         const evalResult = ai.evaluateOffer(offer, bot);
-                        console.log(`[MATCHMAKING] ${bot.getName()} eval: shouldAccept=${evalResult.shouldAccept}, reason=${evalResult.reason}`);
-
                         if (evalResult.shouldAccept) {
-                            console.log(`Auto-accept: ${bot.getName()} accepting offer from ${offer.player}`);
+                            console.log(`Auto-accept: ${bot.getName()} accepting offer from ${offer.player} (Reason: ${evalResult.reason})`);
                             const result = createGame(offer.player, bot.getName(), offer.timeControl, offer.increment, offer.timeStages, offer.variant, offer.startPos, offer.cooldown);
                             if (!result.success) {
-                                console.error(`[MATCHMAKING ERROR] Failed: ${result.error}`);
+                                console.error(`[MATCHMAKING ERROR] Failed to create game: ${result.error}`);
                                 continue;
                             }
                             gameOffers = gameOffers.filter(o => o.player !== offer.player && o.player !== bot.getName());
@@ -755,7 +818,6 @@ if (tournament.checkIsRunning()) {
     }, 1000);
 
     // Timeout Monitor: Check for flagged games every second
-    if (timeoutMonitorInterval) clearInterval(timeoutMonitorInterval);
     timeoutMonitorInterval = setInterval(() => {
         try {
             if (activeGames.size > 0) {
@@ -774,14 +836,63 @@ if (tournament.checkIsRunning()) {
         }
     }, 1000);
 }
+
+function restartMonitorsOnLoad() {
+    if (tournament.checkIsRunning()) {
+        console.log('[STARTUP] Tournament is running, starting monitor intervals...');
+        startTournamentMonitors();
+    } else if (tournament.startTime && tournament.durationLimit > 0 && (activeGames.size > 0 || gameOffers.length > 0)) {
+        console.log('[STARTUP] Tournament expired with lingering games/offers; finalizing...');
+        finalizeExpiredTournament();
+    }
 }
 
-// Save state on interval
-setInterval(saveState, 5000);
+// Periodic save interval is started in startServer() only after loadState() completes
+
+async function gracefulShutdown(signal) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[SHUTDOWN] Received ${signal}, saving state...`);
+
+    if (saveStateInterval) { clearInterval(saveStateInterval); saveStateInterval = null; }
+    if (tournamentMonitorInterval) { clearInterval(tournamentMonitorInterval); tournamentMonitorInterval = null; }
+    if (autoMatchmakingInterval) { clearInterval(autoMatchmakingInterval); autoMatchmakingInterval = null; }
+    if (timeoutMonitorInterval) { clearInterval(timeoutMonitorInterval); timeoutMonitorInterval = null; }
+
+    try {
+        await Promise.race([
+            saveState(),
+            new Promise(resolve => setTimeout(resolve, 4000))
+        ]);
+    } catch (err) {
+        console.error('[SHUTDOWN] Error saving state:', err);
+    }
+
+    try {
+        tournament.getPlayers().forEach(p => {
+            if (typeof p.destroyEngine === 'function') p.destroyEngine();
+        });
+    } catch (err) {
+        console.error('[SHUTDOWN] Error destroying engines:', err);
+    }
+
+    if (typeof dbClient !== 'undefined' && dbClient) {
+        try {
+            await Promise.race([
+                dbClient.close(),
+                new Promise(resolve => setTimeout(resolve, 1500))
+            ]);
+        } catch (err) {
+            console.error('[SHUTDOWN] Error closing MongoDB client:', err);
+        }
+    }
+
+    process.exit(0);
+}
 
 // Save on exit
-process.on('SIGINT', () => { console.log('Saving state...'); saveState(); process.exit(); });
-process.on('SIGTERM', () => { console.log('Saving state...'); saveState(); process.exit(); });
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
 
 // ================= User Authentication & Management =================
@@ -825,6 +936,7 @@ app.post('/api/logout', async (req, res) => {
         if (username) {
             tournament.unregisterPlayer(username);
             gameOffers = gameOffers.filter(o => (o.player || '').toLowerCase() !== username.toLowerCase());
+            saveState({ force: true });
             console.log(`[LOGOUT] Unregistered player ${username} from tournament and removed their game offers`);
         }
     }
@@ -892,7 +1004,11 @@ app.post('/api/register', async (req, res) => {
             // Block if the name belongs to a registered user (across TAT and TAT 2)
             const existingUser = await accountStore.getUserByUsername(name);
             if (existingUser) {
-                return res.status(401).json({ error: 'This name belongs to a registered user. Please log in to use it.' });
+                return res.status(401).json({
+                    error: `The name "${existingUser.username}" is already registered to an account. Please log in to use it or choose a different name.`,
+                    alreadyRegistered: true,
+                    reason: 'account'
+                });
             }
             // Server-side check: One guest human player per browser ID
             if (browserId) {
@@ -919,7 +1035,11 @@ app.post('/api/register', async (req, res) => {
             if (initialElo !== null) existing.setElo(initialElo);
             return res.json({ success: true, message: 'Re-synced with existing tournament registration', name: existing.getName() });
         }
-        return res.status(400).json({ error: 'Player already exists' });
+        return res.status(400).json({
+            error: `The name "${existing.getName()}" is already registered in this tournament. Please choose a different name.`,
+            alreadyRegistered: true,
+            reason: 'tournament'
+        });
     }
 
     if (!isComputer) {
@@ -927,6 +1047,7 @@ app.post('/api/register', async (req, res) => {
     }
 
     tournament.registerPlayer(name, isComputer || false, level !== undefined ? level : null, browserId || null, clientIP, initialElo);
+    saveState({ force: true });
     console.log(`Player registered: ${name} from IP: ${clientIP}`);
     res.json({ success: true, message: 'Player registered', name: name });
 });
@@ -945,6 +1066,7 @@ app.post('/api/reset', (req, res) => {
     if (autoMatchmakingInterval) { clearInterval(autoMatchmakingInterval); autoMatchmakingInterval = null; }
     if (timeoutMonitorInterval) { clearInterval(timeoutMonitorInterval); timeoutMonitorInterval = null; }
 
+    saveState({ force: true });
     console.log('Tournament reset via API');
     res.json({ success: true, message: 'Tournament reset successfully' });
 });
@@ -987,27 +1109,47 @@ app.post('/api/clear-scores', (req, res) => {
     if (tournamentMonitorInterval) { clearInterval(tournamentMonitorInterval); tournamentMonitorInterval = null; }
     if (autoMatchmakingInterval) { clearInterval(autoMatchmakingInterval); autoMatchmakingInterval = null; }
 
+    saveState({ force: true });
     console.log('Scores cleared via API, players kept');
     res.json({ success: true, message: 'Scores cleared successfully' });
 });
 
-// Start tournament
-app.post('/api/start', (req, res) => {
-    const { durationMinutes, allowVariants, allowedVariants, hours, minutes, duration } = req.body;
-
-    // Normalize duration logic (handle hours/minutes/duration fields)
-    let durationMs = 0;
+// Helper to parse tournament duration payload
+function parseTournamentDurationMs(body = {}) {
+    const { durationMinutes, hours, minutes, duration } = body;
     if (durationMinutes) {
-        durationMs = durationMinutes * 60 * 1000;
-        console.log(`Start tournament request: ${durationMinutes} minutes`);
+        return Number(durationMinutes) * 60 * 1000;
     } else if (duration) {
-        durationMs = duration * 1000; // Assume seconds if just "duration"
-        console.log(`Start tournament request: ${duration} seconds`);
+        return Number(duration) * 1000;
     } else if (hours !== undefined || minutes !== undefined) {
-        const h = parseInt(hours || 0);
-        const m = parseInt(minutes || 0);
-        durationMs = (h * 3600 + m * 60) * 1000;
-        console.log(`Start tournament request: ${h}h ${m}m`);
+        const h = parseInt(hours || 0, 10);
+        const m = parseInt(minutes || 0, 10);
+        return (h * 3600 + m * 60) * 1000;
+    }
+    return 0;
+}
+
+// Start or non-destructively update tournament
+app.post('/api/start', (req, res) => {
+    const { allowVariants, allowedVariants, update } = req.body || {};
+    const durationMs = parseTournamentDurationMs(req.body || {});
+    const variantsAllowed = allowVariants !== undefined ? allowVariants : true;
+    const specificVariants = allowedVariants || ['standard', 'freestyle', 'kungfu', 'crazyhouse', 'kingofthehill', 'atomic'];
+
+    // Non-destructive mid-tournament update (preserves scores and elapsed timer)
+    if (update && tournament.checkIsRunning()) {
+        const result = tournament.updateTournament(durationMs, variantsAllowed, specificVariants);
+        if (!result.success) {
+            return res.status(400).json({ error: result.error });
+        }
+        saveState({ force: true });
+        return res.json({
+            success: true,
+            updated: true,
+            remainingTime: result.remainingTime,
+            durationLimit: result.durationLimit,
+            message: 'Tournament updated (scores preserved)'
+        });
     }
 
     if (durationMs <= 0) {
@@ -1018,248 +1160,105 @@ app.post('/api/start', (req, res) => {
         return res.status(400).json({ error: 'Need at least 2 players' });
     }
 
-    // Pass allowVariants and specific allowedVariants
-    const variantsAllowed = allowVariants !== undefined ? allowVariants : true;
-    const specificVariants = allowedVariants || ['standard', 'freestyle', 'kungfu', 'crazyhouse', 'kingofthehill', 'atomic'];
+    console.log(`Start tournament request: ${(durationMs / 60000).toFixed(1)} minutes`);
     tournament.startTournament(durationMs, variantsAllowed, specificVariants);
+    startTournamentMonitors();
 
-    // Start tournament monitor to end games when tournament expires
-    if (tournamentMonitorInterval) { clearInterval(tournamentMonitorInterval); tournamentMonitorInterval = null; }
-    if (autoMatchmakingInterval) { clearInterval(autoMatchmakingInterval); autoMatchmakingInterval = null; }
-
-    tournamentMonitorInterval = setInterval(() => {
-        const isRunning = tournament.checkIsRunning();
-        const remaining = tournament.getRemainingTime();
-
-        // Log status occasionally
-        if (Math.random() < 0.05) {
-            console.log(`[MONITOR] Running: ${isRunning}, Remaining: ${(remaining / 60000).toFixed(1)}m, ActiveGames: ${activeGames.size}, Offers: ${gameOffers.length}`);
-        }
-
-
-        if (!isRunning) {
-            // Clear pending game offers when tournament ends
-            if (gameOffers.length > 0) {
-                const clearedOffers = gameOffers.length;
-                gameOffers.length = 0;
-                console.log(`Cleared ${clearedOffers} pending game offers`);
-            }
-
-            // Terminate active games
-            if (activeGames.size > 0) {
-                console.log('Tournament ended. Terminating all active games...');
-
-                for (const [gameId, game] of activeGames.entries()) {
-                    if (!game.isGameOver) {
-                        const whiteTime = game.whiteTimeRemaining;
-                        const blackTime = game.blackTimeRemaining;
-                        let winner = whiteTime > blackTime ? game.player1 : (blackTime > whiteTime ? game.player2 : null);
-
-                        console.log(`Ending game ${gameId}: ${game.player1} (${whiteTime}ms) vs ${game.player2} (${blackTime}ms). Winner: ${winner || 'Draw'}`);
-                        game.isGameOver = true;
-                        game.winner = winner;
-                        if (game.onGameOver) game.onGameOver({ winner, reason: 'tournament_timeout' });
-                    }
-                    // Clean up game resources
-                    if (game.cleanup) game.cleanup();
-                }
-                // Clear all games immediately when tournament ends
-                activeGames.clear();
-                console.log('All active games cleared.');
-            }
-
-            tournament.getPlayers().forEach(p => p.setBusy(false));
-            recordTournamentResults().catch(err => console.error('[TOURNAMENT_RESULTS] Error:', err));
-            saveState();
-
-            clearInterval(tournamentMonitorInterval);
-            tournamentMonitorInterval = null;
-            if (autoMatchmakingInterval) {
-                clearInterval(autoMatchmakingInterval);
-                autoMatchmakingInterval = null;
-            }
-        }
-    }, 1000);
-
-    // Timeout Monitor: Check for flagged games every second
-    if (timeoutMonitorInterval) clearInterval(timeoutMonitorInterval);
-    timeoutMonitorInterval = setInterval(() => {
-        try {
-            if (activeGames.size > 0) {
-                for (const [gameId, game] of activeGames.entries()) {
-                    if (!game.isGameOver) {
-                        try {
-                            game.checkTimeout();
-                        } catch (err) {
-                            console.error(`[TIMEOUT MONITOR] Error checking timeout for game ${gameId}:`, err);
-                        }
-                    }
-                }
-            }
-        } catch (e) {
-            console.error('[TIMEOUT MONITOR] Global error:', e);
-        }
-    }, 1000);
-
-    // Auto-matchmaking loop
-    autoMatchmakingInterval = setInterval(() => {
-        try {
-            if (!tournament.checkIsRunning()) return;
-
-            const remainingTime = tournament.getRemainingTime();
-            const players = tournament.getPlayers();
-
-            // Self-healing: clear busy state if player is not in any active game
-            for (const p of players) {
-                if (p.isBusy()) {
-                    const activeGameId = p.getActiveGameId();
-                    if (!activeGameId || !activeGames.has(activeGameId)) {
-                        let gameFound = false;
-                        for (const [id, game] of activeGames.entries()) {
-                            if (game.player1 === p.getName() || game.player2 === p.getName()) {
-                                gameFound = true;
-                                break;
-                            }
-                        }
-                        if (!gameFound) {
-                            console.log(`[Self-Healing] Clearing stuck busy state for ${p.getName()}`);
-                            p.setBusy(false);
-                        }
-                    }
-                }
-            }
-
-            // 1. Offer Creation Logic
-            // Find idle computers who don't have an active offer
-            const idleComputers = players.filter(p =>
-                p.isComputerPlayer() &&
-                !p.isBusy() &&
-                !gameOffers.some(o => o.player === p.getName())
-            );
-
-            const candidates = players.filter(p => !p.isBusy());
-
-            // Log matchmaking activity every 10 seconds (every 5th tick)
-            if (Math.random() < 0.2) {
-                console.log(`[Matchmaking] ${idleComputers.length} idle computers, ${gameOffers.length} active offers, ${candidates.length} available players`);
-            }
-
-            // Shuffle to avoid order bias
-            idleComputers.sort(() => Math.random() - 0.5);
-
-            // Limit number of new offers per tick to avoid flooding
-            let newOffersCount = 0;
-            const MAX_NEW_OFFERS = 3;
-
-            for (const bot of idleComputers) {
-                if (newOffersCount >= MAX_NEW_OFFERS) break;
-                if (bot.isBusy()) continue;
-
-                // 30% chance to create an offer per tick if idle (increased from 10% for more activity)
-                const shouldCreateOffer = Math.random() <= 0.3;
-                if (!shouldCreateOffer) continue;
-
-                const match = TournamentAI.findBestMatch(bot, candidates, remainingTime, tournament);
-
-                if (match) {
-                    // Create offer with AI-selected variant for bonus points
-                    const offer = {
-                        id: offerIdCounter++,
-                        player: bot.getName(),
-                        elo: bot.getElo(),
-                        timeControl: match.timeControl,
-                        increment: match.increment,
-                        variant: match.variant || 'standard', // AI strategically selects variant
-                        targets: ['Any'], // Open to all, but AI targeted specific opponent in mind
-                        timestamp: Date.now()
-                    };
-
-                    console.log(`Auto-offer: ${bot.getName()} offering ${offer.timeControl}m+${offer.increment}s [${offer.variant}]`);
-                    gameOffers.push(offer);
-                    newOffersCount++;
-                }
-            }
-
-            // 2. Offer Acceptance Logic
-            const now = Date.now();
-
-            // Debug: Log offer count
-            if (gameOffers.length > 0) {
-                console.log(`[MATCHMAKING] Processing ${gameOffers.length} offers. Computers: ${players.filter(p => p.isComputerPlayer()).map(p => `${p.getName()}(busy=${p.isBusy()})`).join(', ')}`);
-            }
-
-            // Iterate over a copy to safely modify the original array
-            const currentOffers2 = [...gameOffers];
-            for (const offer of currentOffers2) {
-                // Safety check to ensure it wasn't processed/removed
-                if (!gameOffers.some(o => o.id === offer.id)) continue;
-
-                // Human Priority Delay: Computers wait before accepting to give humans a chance
-                const offerAge = now - offer.timestamp;
-                if (offerAge < HUMAN_PRIORITY_DELAY) {
-                    console.log(`[MATCHMAKING] Offer ${offer.id} from ${offer.player} waiting (${Math.round(offerAge / 1000)}s/${HUMAN_PRIORITY_DELAY / 1000}s)`);
-                    continue;
-                }
-
-                const creator = tournament.getPlayerByName(offer.player);
-                if (!creator || creator.isBusy()) {
-                    console.log(`[MATCHMAKING] Removing offer ${offer.id}: creator ${offer.player} is busy or not found`);
-                    gameOffers = gameOffers.filter(o => o.id !== offer.id);
-                    continue;
-                }
-
-                // Find computers that can accept this offer
-                const validBots = players.filter(p => {
-                    // Must be a computer, not busy, and not the offer creator
-                    if (!p.isComputerPlayer() || p.isBusy() || p.getName() === offer.player) return false;
-
-                    // If offer is targeted, must be the target
-                    if (offer.targets && offer.targets.length > 0 && !offer.targets.includes('Any')) {
-                        return offer.targets.includes(p.getName());
-                    }
-
-                    return true;
-                });
-
-                if (Math.random() < 0.1) {
-                    console.log(`[MATCHMAKING] Offer ${offer.id} from ${offer.player}: ${validBots.length} valid bots`);
-                }
-
-                if (validBots.length > 0) {
-                    // Shuffle available bots
-                    validBots.sort(() => Math.random() - 0.5);
-
-                    // Re-instantiate AI to evaluate (lightweight)
-                    const ai = new TournamentAI(tournament);
-
-                    for (const bot of validBots) {
-                        if (bot.isBusy()) continue; // extra safety check
-                        const evalResult = ai.evaluateOffer(offer, bot);
-                        // console.log(`[MATCHMAKING] Evaluating ${bot.getName()} for offer from ${offer.player}: shouldAccept=${evalResult.shouldAccept}, reason=${evalResult.reason}`);
-
-                        if (evalResult.shouldAccept) {
-                            console.log(`Auto-accept: ${bot.getName()} accepting offer from ${offer.player} (Reason: ${evalResult.reason})`);
-
-                            const result = createGame(offer.player, bot.getName(), offer.timeControl, offer.increment, offer.timeStages, offer.variant, offer.startPos, offer.cooldown);
-                            if (!result.success) {
-                                console.error(`[MATCHMAKING ERROR] Failed to create game: ${result.error}`);
-                                continue; // Try next bot if this failed
-                            }
-
-                            // Remove other offers from these players
-                            gameOffers = gameOffers.filter(o => o.player !== offer.player && o.player !== bot.getName());
-
-                            break; // Offer taken
-                        }
-                    }
-                }
-            }
-        } catch (err) {
-            console.error('[MATCHMAKING ERROR]', err);
-        }
-    }, 1000);
-
+    saveState({ force: true });
     res.json({ success: true, message: 'Tournament started' });
+});
+
+// Non-destructive update endpoint for running tournament
+app.post('/api/update', (req, res) => {
+    const { allowVariants, allowedVariants } = req.body || {};
+    const durationMs = parseTournamentDurationMs(req.body || {});
+    const variantsAllowed = allowVariants !== undefined ? allowVariants : tournament.allowVariants;
+    const specificVariants = allowedVariants || tournament.allowedVariants;
+
+    const result = tournament.updateTournament(durationMs, variantsAllowed, specificVariants);
+    if (!result.success) {
+        return res.status(400).json({ error: result.error });
+    }
+    saveState({ force: true });
+    res.json({
+        success: true,
+        updated: true,
+        remainingTime: result.remainingTime,
+        durationLimit: result.durationLimit,
+        message: 'Tournament updated (scores preserved)'
+    });
+});
+
+// Extend a running tournament or resume a finished one with more time
+app.post('/api/extend', (req, res) => {
+    const addMinutes = Number(req.body && req.body.addMinutes);
+    if (!Number.isFinite(addMinutes) || addMinutes <= 0 || addMinutes > 1440) {
+        return res.status(400).json({ error: 'addMinutes must be a positive number up to 1440' });
+    }
+
+    const result = tournament.extendTournament(Math.round(addMinutes * 60 * 1000));
+    if (!result.success) {
+        return res.status(400).json({ error: result.error });
+    }
+
+    if (result.resumed) {
+        startTournamentMonitors();
+    }
+
+    saveState({ force: true });
+    res.json({
+        success: true,
+        ...result,
+        message: result.resumed
+            ? `Tournament resumed with +${addMinutes}m (players & scores kept!)`
+            : `Added +${addMinutes}m to tournament clock`
+    });
+});
+
+// Restore the last reset tournament roster on the server
+app.post('/api/restore-roster', async (req, res) => {
+    if (tournament.checkIsRunning()) {
+        return res.status(400).json({ error: 'Cannot restore roster while tournament is running' });
+    }
+    if (!Array.isArray(tournament.lastRoster) || tournament.lastRoster.length === 0) {
+        return res.status(400).json({ error: 'No previous roster available to restore' });
+    }
+
+    let restoredCount = 0;
+    for (const entry of tournament.lastRoster) {
+        if (!entry || !entry.name) continue;
+        if (tournament.getPlayerByName(entry.name)) continue;
+
+        if (entry.isComputer) {
+            tournament.registerPlayer(entry.name, true, entry.level, null, null, null);
+            restoredCount++;
+        } else {
+            let elo = (typeof entry.elo === 'number') ? entry.elo : 400;
+            try {
+                const acc = await accountStore.getUserByUsername(entry.name);
+                if (acc && typeof acc.elo === 'number') {
+                    elo = acc.elo;
+                }
+            } catch (err) {
+                console.error('[RESTORE_ROSTER] Account lookup failed for', entry.name, err.message);
+            }
+            tournament.registerPlayer(entry.name, false, null, entry.browserId || null, entry.clientIP || null, elo);
+            restoredCount++;
+        }
+    }
+
+    tournament.startTime = null;
+    tournament.isRunning = false;
+    saveState({ force: true });
+
+    res.json({
+        success: true,
+        restoredCount,
+        config: tournament.lastConfig || null,
+        message: restoredCount > 0
+            ? `Restored ${restoredCount} player${restoredCount === 1 ? '' : 's'} from the previous tournament!`
+            : 'All players from the previous roster are already registered.'
+    });
 });
 
 // Get tournament status
@@ -1283,6 +1282,13 @@ app.get('/api/status', (req, res) => {
         durationLimit: tournament.durationLimit,
         players,
         offers: gameOffers,
+        lastRoster: (tournament.lastRoster || []).map(p => ({
+            name: p.name,
+            isComputer: p.isComputer,
+            level: p.level,
+            elo: p.elo
+        })),
+        lastConfig: tournament.lastConfig || null,
         // Expose current config so UI can sync
         config: {
             durationLimit: tournament.durationLimit,
@@ -1311,6 +1317,7 @@ app.post('/api/result', (req, res) => {
 
     // Use Tournament's recordGameResult for ELO and score multipliers
     tournament.recordGameResult(player1, player2, winner || null, gameDuration, variant || 'standard');
+    saveState({ force: true });
 
     res.json({ success: true, message: 'Result recorded' });
 });
@@ -1369,6 +1376,7 @@ app.post('/api/offers/create', (req, res) => {
     };
 
     gameOffers.push(offer);
+    saveState({ force: true });
     res.json({ success: true, gameStarted: false, offerId: offer.id, message: 'Offer created', offer: offer });
 });
 
@@ -1422,6 +1430,7 @@ app.post('/api/offers/accept', (req, res) => {
         return res.status(400).json(result);
     }
 
+    saveState({ force: true });
     res.json(result);
 });
 
@@ -1566,8 +1575,16 @@ app.post('/api/game/:gameId/resign', (req, res) => {
         return res.status(404).json({ error: 'Game not found' });
     }
 
-    // Convert player name to color (case-insensitive)
-    const color = player.toLowerCase() === game.player1.toLowerCase() ? 'white' : 'black';
+    // Convert player name to color (case-insensitive) and require participant
+    const playerLower = typeof player === 'string' ? player.toLowerCase() : '';
+    let color = null;
+    if (playerLower && playerLower === game.player1.toLowerCase()) {
+        color = 'white';
+    } else if (playerLower && playerLower === game.player2.toLowerCase()) {
+        color = 'black';
+    } else {
+        return res.status(403).json({ error: 'Only players in this game can resign' });
+    }
     const result = game.resign(color);
 
     if (!result.success) {
@@ -1587,8 +1604,16 @@ app.post('/api/game/:gameId/offer-draw', (req, res) => {
         return res.status(404).json({ error: 'Game not found' });
     }
 
-    // Convert player name to color (case-insensitive)
-    const color = player.toLowerCase() === game.player1.toLowerCase() ? 'white' : 'black';
+    // Convert player name to color (case-insensitive) and require participant
+    const playerLower = typeof player === 'string' ? player.toLowerCase() : '';
+    let color = null;
+    if (playerLower && playerLower === game.player1.toLowerCase()) {
+        color = 'white';
+    } else if (playerLower && playerLower === game.player2.toLowerCase()) {
+        color = 'black';
+    } else {
+        return res.status(403).json({ error: 'Only players in this game can offer a draw' });
+    }
     const result = game.offerDraw(color);
 
     if (!result.success) {
@@ -1693,6 +1718,9 @@ async function startServer() {
     if (typeof connectDB === 'function') await connectDB();
     await accountStore.init(db);
     if (typeof loadState === 'function') await loadState();
+    stateLoaded = true;
+    if (saveStateInterval) clearInterval(saveStateInterval);
+    saveStateInterval = setInterval(saveState, 5000);
     restartMonitorsOnLoad();
 
     app.listen(PORT, '0.0.0.0', () => {

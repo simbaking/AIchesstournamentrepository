@@ -23,8 +23,8 @@ class Crazyhouse extends BaseVariant {
             return { success: false, message: 'Game is over' };
         }
 
-        const isWhite = playerName === this.game.player1;
-        const isBlack = playerName === this.game.player2;
+        const isWhite = playerName.toLowerCase() === this.game.player1.toLowerCase();
+        const isBlack = playerName.toLowerCase() === this.game.player2.toLowerCase();
 
         if (!isWhite && !isBlack) {
             return { success: false, message: 'Unknown player' };
@@ -70,6 +70,7 @@ class Crazyhouse extends BaseVariant {
             notation: dropNotation
         });
 
+        this.game.applyClockUpdateForMove();
         this.game.isWhiteTurn = !this.game.isWhiteTurn;
         this.game.lastMoveTime = Date.now();
 

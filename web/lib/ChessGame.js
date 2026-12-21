@@ -41,13 +41,15 @@ class ChessGame {
         this.isWhiteTurn = true;
         this.startTime = Date.now();
         this.isGameOver = false;
+        this._cleanedUp = false;
         this.winner = null;
         this.termination = null; // 'checkmate', 'stalemate', 'draw', 'resignation', 'timeout'
         this.moveHistory = [];
         this.onGameOver = onGameOver;
 
         // Time control
-        this.timeControlMs = timeControlMinutes * 60 * 1000;
+        const tc = Number(timeControlMinutes);
+        this.timeControlMs = (isNaN(tc) || tc <= 0 ? 10 : tc) * 60 * 1000;
         // Ensure increment is a valid number
         const inc = Number(incrementSeconds);
         this.incrementMs = (isNaN(inc) ? 0 : inc) * 1000;
@@ -194,6 +196,9 @@ class ChessGame {
                 if (this.variantStrategy.setupComputerPlayer) {
                     this.variantStrategy.setupComputerPlayer(this.computerPlayers.white);
                 }
+                if (typeof this.computerPlayers.white.prepareForVariant === 'function') {
+                    this.computerPlayers.white.prepareForVariant(this.variant);
+                }
             } else {
                 this.computerPlayers.white = null;
                 this.computerPlayers.whiteIsShared = false;
@@ -213,6 +218,9 @@ class ChessGame {
                 }
                 if (this.variantStrategy.setupComputerPlayer) {
                     this.variantStrategy.setupComputerPlayer(this.computerPlayers.black);
+                }
+                if (typeof this.computerPlayers.black.prepareForVariant === 'function') {
+                    this.computerPlayers.black.prepareForVariant(this.variant);
                 }
             } else {
                 this.computerPlayers.black = null;
@@ -396,7 +404,7 @@ class ChessGame {
         };
     }
 
-    static fromJSON(data, onGameOver) {
+    static fromJSON(data, onGameOver, options = {}) {
         const cooldownSeconds = data.cooldownMs / 1000;
         const timeControlMinutes = data.timeControlMs / 60 / 1000;
         const incrementSeconds = data.incrementMs / 1000;
@@ -429,7 +437,7 @@ class ChessGame {
         game.capturedByBlack = data.capturedByBlack;
         game.whitePlayerType = data.whitePlayerType;
         game.blackPlayerType = data.blackPlayerType;
-        game.isComputerThinking = data.isComputerThinking || { white: false, black: false };
+        game.isComputerThinking = { white: false, black: false };
         game.isGameOver = data.isGameOver;
         game.winner = data.winner;
         game.termination = data.termination;
@@ -442,14 +450,14 @@ class ChessGame {
         game.lastMove = data.lastMove;
 
         if (data.whitePlayerType === 'computer' && data.computerLevels && data.computerLevels.white !== null) {
-            game.setPlayerType('white', 'computer', data.computerLevels.white);
+            game.setPlayerType('white', 'computer', data.computerLevels.white, options.whiteEngine || null);
         }
         if (data.blackPlayerType === 'computer' && data.computerLevels && data.computerLevels.black !== null) {
-            game.setPlayerType('black', 'computer', data.computerLevels.black);
+            game.setPlayerType('black', 'computer', data.computerLevels.black, options.blackEngine || null);
         }
 
         // Restore any running computers
-        if (!game.isGameOver) {
+        if (!game.isGameOver && !options.deferStart) {
             game.scheduleComputerMove();
         }
 
@@ -679,7 +687,7 @@ class ChessGame {
     }
 
     checkTimeout() {
-        if (this.isGameOver) return false;
+        if (this.isGameOver || (this.variantStrategy && !this.variantStrategy.usesClocks())) return false;
 
         const now = Date.now();
         const timeSpent = now - this.lastMoveTime;
@@ -714,6 +722,47 @@ class ChessGame {
 
     getCurrentPlayer() {
         return this.isWhiteTurn ? this.player1 : this.player2;
+    }
+
+    applyClockUpdateForMove() {
+        if (this.variantStrategy && !this.variantStrategy.usesClocks()) {
+            return;
+        }
+
+        // Subtract time spent during the turn first, then add increment
+        const timeSpent = Date.now() - this.lastMoveTime;
+
+        if (this.isWhiteTurn) {
+            this.whiteTimeRemaining = Math.max(0, this.whiteTimeRemaining - timeSpent);
+            this.whiteTimeRemaining += this.incrementMs;
+
+            // Check for time stages (Classical controls)
+            const moveCount = Math.ceil(this.moveHistory.length / 2); // White moves correspond to odd history length (1->1, 3->2)
+            // Wait, if I just pushed the move, history length is 1. ceil(0.5) = 1. Correct.
+
+            if (this.timeStages && this.timeStages.length > 0) {
+                const stage = this.timeStages.find(s => s.moves === moveCount);
+                if (stage) {
+                    const addedMs = stage.minutes * 60000;
+                    this.whiteTimeRemaining += addedMs;
+                    console.log(`[GAME] Added ${stage.minutes}m to White at move ${moveCount}`);
+                }
+            }
+        } else {
+            this.blackTimeRemaining = Math.max(0, this.blackTimeRemaining - timeSpent);
+            this.blackTimeRemaining += this.incrementMs;
+
+            const moveCount = this.moveHistory.length / 2; // Black moves correspond to even history length (2->1, 4->2)
+
+            if (this.timeStages && this.timeStages.length > 0) {
+                const stage = this.timeStages.find(s => s.moves === moveCount);
+                if (stage) {
+                    const addedMs = stage.minutes * 60000;
+                    this.blackTimeRemaining += addedMs;
+                    console.log(`[GAME] Added ${stage.minutes}m to Black at move ${moveCount}`);
+                }
+            }
+        }
     }
 
     executeMove(startX, startY, endX, endY, promotionPiece = 'queen', castlingSide = null) {
@@ -906,43 +955,8 @@ class ChessGame {
             this.lastMove = { startX, startY, endX, endY, piece: piece.type };
         }
 
-        // Add increment to the player who just moved
-        // Fix: Subtract time spent during the turn first
-        const timeSpent = Date.now() - this.lastMoveTime;
-
-        
-        
-        if (this.isWhiteTurn) {
-            this.whiteTimeRemaining = Math.max(0, this.whiteTimeRemaining - timeSpent);
-            this.whiteTimeRemaining += this.incrementMs;
-
-            // Check for time stages (Classical controls)
-            const moveCount = Math.ceil(this.moveHistory.length / 2); // White moves correspond to odd history length (1->1, 3->2)
-            // Wait, if I just pushed the move, history length is 1. ceil(0.5) = 1. Correct.
-
-            if (this.timeStages && this.timeStages.length > 0) {
-                const stage = this.timeStages.find(s => s.moves === moveCount);
-                if (stage) {
-                    const addedMs = stage.minutes * 60000;
-                    this.whiteTimeRemaining += addedMs;
-                    console.log(`[GAME] Added ${stage.minutes}m to White at move ${moveCount}`);
-                }
-            }
-        } else {
-            this.blackTimeRemaining = Math.max(0, this.blackTimeRemaining - timeSpent);
-            this.blackTimeRemaining += this.incrementMs;
-
-            const moveCount = this.moveHistory.length / 2; // Black moves correspond to even history length (2->1, 4->2)
-
-            if (this.timeStages && this.timeStages.length > 0) {
-                const stage = this.timeStages.find(s => s.moves === moveCount);
-                if (stage) {
-                    const addedMs = stage.minutes * 60000;
-                    this.blackTimeRemaining += addedMs;
-                    console.log(`[GAME] Added ${stage.minutes}m to Black at move ${moveCount}`);
-                }
-            }
-        }
+        // Apply clock deduction, increment, and time stage bonuses
+        this.applyClockUpdateForMove();
 
         if (this.variantStrategy.shouldToggleTurn && !this.variantStrategy.shouldToggleTurn()) {
             this.lastMoveTime = Date.now();
@@ -1005,7 +1019,7 @@ class ChessGame {
     }
 
     scheduleComputerMove(delayOverride = null, retryCount = 0) {
-        if (this.isGameOver) return;
+        if (this.isGameOver || this._cleanedUp) return;
 
         const colorName = this.isWhiteTurn ? 'white' : 'black';
 
@@ -1073,7 +1087,7 @@ class ChessGame {
             console.log(`[COMPUTER] Scheduling move for ${isComputerWhite ? 'White' : 'Black'} in ${finalDelay}ms`);
 
             setTimeout(() => {
-                if (this.isGameOver) return; // Game might have ended during delay
+                if (this.isGameOver || this._cleanedUp) return; // Game might have ended during delay
 
                 // Get actual remaining time for the computer to calculate thinking time
                 let currentTimeRemaining = this.isWhiteTurn ? this.whiteTimeRemaining : this.blackTimeRemaining;
@@ -1101,7 +1115,7 @@ class ChessGame {
 
                         if (legalMoves.length === 0) {
                             console.error(`[COMPUTER] Level ${computer.level}: No legal moves found`);
-                            this.scheduleComputerMove(200 * Math.min(retryCount + 1, 10), retryCount + 1);
+                            if (this.isComputerThinking) this.isComputerThinking[colorName] = false;
                             return;
                         }
 
@@ -1122,16 +1136,16 @@ class ChessGame {
                         let thinkDelay;
                         if (computer.level === -1) {
                             const divisor = this.variantStrategy.hasCooldowns() ? 1000 : 250;
-                            thinkDelay = Math.max(100, Math.floor(currentTimeRemaining / divisor) * 2) + 1000;
+                            thinkDelay = Math.min(3000, Math.max(100, Math.floor(currentTimeRemaining / divisor) * 2) + 1000);
                         } else {
                             const divisor = this.variantStrategy.hasCooldowns() ? 1000 : 250;
                             const consistencyTime = Math.max(50, Math.floor(currentTimeRemaining / divisor));
-                            thinkDelay = consistencyTime * 5;
+                            thinkDelay = Math.min(2500, consistencyTime * 5);
                         }
                         console.log(`[COMPUTER] Level ${computer.level}: Selected move ${bestMove}, thinking for ${thinkDelay}ms`);
 
                         setTimeout(() => {
-                            if (this.isGameOver) return;
+                            if (this.isGameOver || this._cleanedUp) return;
 
                             // Bug 5 fix: Verify turn hasn't changed during delay
                             if (this.isWhiteTurn !== isComputerWhite) {
@@ -1165,7 +1179,7 @@ class ChessGame {
                         (this.isWhiteTurn ? this.whiteReserve : this.blackReserve) : [];
 
                     const moveCallback = (result) => {
-                        if (this.isGameOver) return;
+                        if (this.isGameOver || this._cleanedUp) return;
 
                         try {
                             // Handle drop moves (Crazyhouse)
@@ -1189,7 +1203,7 @@ class ChessGame {
                             // Handle stockfish errors / no moves found
                             if (!bestMove || bestMove === '(none)') {
                                 console.error(`[COMPUTER] Engine returned ${bestMove ? '(none)' : 'null'} for ${colorName} - resetting engine and retrying...`);
-                                computer.init(); // Safely restart the engine process
+                                computer.init(computer.currentWorkerVariant || 'standard'); // Safely restart the engine process
                                 this.scheduleComputerMove(1000, retryCount + 1);
                                 return;
                             }
@@ -1663,14 +1677,14 @@ class ChessGame {
 
     getState() {
         // Update time for current player to be accurate for client
+        const usesClocks = !this.variantStrategy || this.variantStrategy.usesClocks();
         let currentWhiteTime = this.whiteTimeRemaining;
         let currentBlackTime = this.blackTimeRemaining;
 
-        if (!this.isGameOver) {
+        if (!this.isGameOver && usesClocks) {
             const timeSpent = Date.now() - this.lastMoveTime;
-            
-        
-        if (this.isWhiteTurn) {
+
+            if (this.isWhiteTurn) {
                 currentWhiteTime -= timeSpent;
             } else {
                 currentBlackTime -= timeSpent;
@@ -1691,6 +1705,7 @@ class ChessGame {
             moveHistory: this.moveHistory,
             whiteTimeRemaining: Math.max(0, currentWhiteTime),
             blackTimeRemaining: Math.max(0, currentBlackTime),
+            usesClocks,
             timeControl: this.timeControlMs / 60000,
             increment: this.incrementMs / 1000,
             drawOfferedBy: this.drawOfferedBy,
@@ -1760,14 +1775,19 @@ class ChessGame {
     }
 
     cleanup() {
+        this._cleanedUp = true;
         if (this.computerPlayers.white) {
             if (this.computerPlayers.whiteIsShared) {
-                // Persistent engine — stop any ongoing search/ponder but keep the worker alive
+                // Persistent engine — reset per-game state while keeping the worker alive
                 console.log('[GAME] Stopping White engine search (shared — worker stays alive)');
-                if (this.computerPlayers.white.isPondering || this.computerPlayers.white.pendingCallback) {
-                    this.computerPlayers.white.sendCommand('stop');
+                if (typeof this.computerPlayers.white.resetForNewGame === 'function') {
+                    this.computerPlayers.white.resetForNewGame();
+                } else {
+                    if (this.computerPlayers.white.isPondering || this.computerPlayers.white.pendingCallback) {
+                        this.computerPlayers.white.sendCommand('stop');
+                    }
+                    this.computerPlayers.white.clearPonderState && this.computerPlayers.white.clearPonderState();
                 }
-                this.computerPlayers.white.clearPonderState && this.computerPlayers.white.clearPonderState();
             } else {
                 console.log('[GAME] Terminating White Computer');
                 this.computerPlayers.white.quit();
@@ -1776,10 +1796,14 @@ class ChessGame {
         if (this.computerPlayers.black) {
             if (this.computerPlayers.blackIsShared) {
                 console.log('[GAME] Stopping Black engine search (shared — worker stays alive)');
-                if (this.computerPlayers.black.isPondering || this.computerPlayers.black.pendingCallback) {
-                    this.computerPlayers.black.sendCommand('stop');
+                if (typeof this.computerPlayers.black.resetForNewGame === 'function') {
+                    this.computerPlayers.black.resetForNewGame();
+                } else {
+                    if (this.computerPlayers.black.isPondering || this.computerPlayers.black.pendingCallback) {
+                        this.computerPlayers.black.sendCommand('stop');
+                    }
+                    this.computerPlayers.black.clearPonderState && this.computerPlayers.black.clearPonderState();
                 }
-                this.computerPlayers.black.clearPonderState && this.computerPlayers.black.clearPonderState();
             } else {
                 console.log('[GAME] Terminating Black Computer');
                 this.computerPlayers.black.quit();
