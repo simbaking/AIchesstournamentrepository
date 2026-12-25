@@ -1147,13 +1147,16 @@ class ChessGame {
                         if (computer.level === -1) {
                             const divisor = this.variantStrategy.hasCooldowns() ? 1000 : 250;
                             thinkDelay = Math.min(3000, Math.max(100, Math.floor(safeTimeRemaining / divisor) * 2) + 1000);
+                            if (!this.variantStrategy.hasCooldowns() && safeTimeRemaining < 20000 && typeof computer.computeTargetThinkTime === 'function') {
+                                thinkDelay = Math.min(thinkDelay, computer.computeTargetThinkTime(safeTimeRemaining, this.variant));
+                            }
                         } else {
                             const divisor = this.variantStrategy.hasCooldowns() ? 1000 : 250;
                             const consistencyTime = Math.max(50, Math.floor(safeTimeRemaining / divisor));
                             const minTarget = typeof computer.computeTargetThinkTime === 'function'
                                 ? computer.computeTargetThinkTime(safeTimeRemaining, this.variant)
-                                : 600;
-                            thinkDelay = Math.min(2500, Math.max(minTarget, consistencyTime * 5));
+                                : 1100;
+                            thinkDelay = Math.min(2800, Math.max(minTarget, consistencyTime * 5));
                         }
                         console.log(`[COMPUTER] Level ${computer.level}: Selected move ${bestMove}, thinking for ${thinkDelay}ms`);
 

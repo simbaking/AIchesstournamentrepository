@@ -24,6 +24,8 @@ class ComputerPlayer {
         this.lastWdl = null;
         this.pendingCallback = null;
         this.pendingRequest = null;
+        this.artificialThinkTimeout = null;
+        this._requestSeq = 0;
         this.moveHistory = [];
         this.thinkingStartTime = 0;
         this.simpleEngine = null;
@@ -75,7 +77,58 @@ class ComputerPlayer {
         return this.lastEvaluation || 0;
     }
 
+    /**
+     * Compute a realistic, clock-aware artificial thinking duration (ms)
+     * so no CPU level ever replies instantaneously or lands inside a single
+     * 1s UI poll tick on normal clocks.
+     */
+    computeTargetThinkTime(remainingTimeMs = 60000, variant = 'standard') {
+        const safeRemaining = (typeof remainingTimeMs === 'number' && Number.isFinite(remainingTimeMs) && remainingTimeMs >= 0)
+            ? remainingTimeMs
+            : 60000;
+        const isKungFu = String(variant || '').toLowerCase().includes('kungfu');
+        if (isKungFu) {
+            return Math.round(425 * (0.85 + Math.random() * 0.3));
+        }
+
+        const consistencyTime = Math.max(50, Math.floor(safeRemaining / 250));
+        let minFloor;
+        if (safeRemaining >= 20000) {
+            minFloor = 1100;
+        } else if (safeRemaining >= 1000) {
+            minFloor = Math.max(250, Math.floor(safeRemaining * 0.055));
+        } else {
+            minFloor = Math.max(120, Math.floor(safeRemaining * 0.25));
+        }
+
+        const baseTarget = Math.min(2400, Math.max(minFloor, consistencyTime * 4));
+        const jitter = 0.85 + Math.random() * 0.3;
+        return Math.min(2800, Math.max(minFloor, Math.round(baseTarget * jitter)));
+    }
+
+    _clearArtificialThinkTimeout() {
+        if (this.artificialThinkTimeout) {
+            clearTimeout(this.artificialThinkTimeout);
+            this.artificialThinkTimeout = null;
+        }
+    }
+
+    _scheduleDelayedCallback(seq, delayMs, fn) {
+        this._clearArtificialThinkTimeout();
+        if (delayMs <= 0) {
+            if (seq === this._requestSeq) fn();
+            return;
+        }
+        this.artificialThinkTimeout = setTimeout(() => {
+            this.artificialThinkTimeout = null;
+            if (seq !== this._requestSeq) return;
+            fn();
+        }, delayMs);
+    }
+
     init() {
+        this._requestSeq++;
+        this._clearArtificialThinkTimeout();
         if (this.level === -1 || this.level === -0.5) return;
         sharedStockfish.cancelClient(this._clientId);
         sharedStockfish.ensureStarted();
@@ -116,25 +169,42 @@ class ComputerPlayer {
     }
 
     getBestMove(fen, callback, remainingTimeMs = 60000, variant = 'standard') {
+        const seq = ++this._requestSeq;
+        this._clearArtificialThinkTimeout();
+
+        const safeRemainingMs = (typeof remainingTimeMs === 'number' && Number.isFinite(remainingTimeMs) && remainingTimeMs >= 0)
+            ? remainingTimeMs
+            : 60000;
+        const isKungFu = String(variant || '').toLowerCase().includes('kungfu');
+
         // Use SimpleEngine only for level -1 and -0.5
         if (this.simpleEngine && (this.level === -1 || this.level === -0.5)) {
             if (this.level === -1) {
-                const divisor = String(variant).includes('kungfu') ? 1000 : 250;
-                const thinkDelay = Math.min(3000, Math.max(100, Math.floor(remainingTimeMs / divisor) * 2) + 1000);
+                const divisor = isKungFu ? 1000 : 250;
+                let thinkDelay = Math.min(3000, Math.max(100, Math.floor(safeRemainingMs / divisor) * 2) + 1000);
+                if (!isKungFu && safeRemainingMs < 20000) {
+                    thinkDelay = Math.min(thinkDelay, this.computeTargetThinkTime(safeRemainingMs, variant));
+                }
                 console.log(`[COMPUTER] Level -1 (random), thinking for ${thinkDelay}ms (base + 1s bonus)`);
-                setTimeout(() => {
+                this._scheduleDelayedCallback(seq, thinkDelay, () => {
                     this.simpleEngine.getRandomMove(fen, callback, variant);
-                }, thinkDelay);
+                });
             } else {
+                const targetThinkTime = this.computeTargetThinkTime(safeRemainingMs, variant);
                 const calcStart = Date.now();
                 this.simpleEngine.getMinimaxMove(fen, (result) => {
+                    if (seq !== this._requestSeq) return;
                     const calcTime = Date.now() - calcStart;
-                    const MAX_WAIT = 2500;
-                    const waitTime = Math.min(calcTime * 50, MAX_WAIT);
-                    console.log(`[COMPUTER] Level -0.5 (minimax), calc took ${calcTime}ms, waiting ${waitTime}ms (50x, capped at ${MAX_WAIT}ms)`);
-                    setTimeout(() => {
+                    const MAX_WAIT = 2800;
+                    const scaledWait = Math.min(calcTime * 50, 2500);
+                    const hasMove = Boolean(result && result.move);
+                    const waitTime = hasMove
+                        ? Math.min(MAX_WAIT, Math.max(scaledWait, Math.max(0, targetThinkTime - calcTime)))
+                        : 0;
+                    console.log(`[COMPUTER] Level -0.5 (minimax), calc took ${calcTime}ms, waiting ${waitTime}ms (target: ${targetThinkTime}ms, cap: ${MAX_WAIT}ms)`);
+                    this._scheduleDelayedCallback(seq, waitTime, () => {
                         callback(result);
-                    }, waitTime);
+                    });
                 }, 2, variant);
             }
             return;
@@ -144,14 +214,15 @@ class ComputerPlayer {
         const variantParts = String(variant || 'standard').split(',').map(v => v.trim());
         const wantChess960 = variantParts.includes('freestyle') || variantParts.includes('chess960') || !!this.chess960Mode;
         const skill = Math.max(0, Math.min(20, Math.floor(this.level)));
-        const divisor = String(variant).includes('kungfu') ? 1000 : 250;
-        const consistencyTime = Math.max(50, Math.floor(remainingTimeMs / divisor));
+        const divisor = isKungFu ? 1000 : 250;
+        const consistencyTime = Math.max(50, Math.floor(safeRemainingMs / divisor));
         const searchTimeMs = Math.max(50, Math.min(2000, consistencyTime));
+        const targetThinkTime = this.computeTargetThinkTime(safeRemainingMs, variant);
 
         this.thinkingStartTime = Date.now();
         this.pendingCallback = callback;
 
-        console.log(`[COMPUTER] Level ${this.level} (${uciVariant}${wantChess960 ? '/960' : ''}), remaining: ${remainingTimeMs}ms, search: ${searchTimeMs}ms`);
+        console.log(`[COMPUTER] Level ${this.level} (${uciVariant}${wantChess960 ? '/960' : ''}), remaining: ${safeRemainingMs}ms, search: ${searchTimeMs}ms, targetThink: ${targetThinkTime}ms`);
 
         sharedStockfish.enqueueSearch({
             clientId: this._clientId,
@@ -163,6 +234,7 @@ class ComputerPlayer {
             consistencyTime,
             searchTimeMs,
             callback: (res) => {
+                if (seq !== this._requestSeq) return;
                 this.pendingCallback = null;
                 const move = res ? res.move : null;
                 const evaluation = (res && typeof res.evaluation === 'number') ? res.evaluation : 0;
@@ -172,9 +244,9 @@ class ComputerPlayer {
                 this.lastWdl = wdl;
 
                 const thinkingTime = Date.now() - this.thinkingStartTime;
-                console.log(`[COMPUTER] Bestmove: ${move}, eval: ${evaluation}, took: ${thinkingTime}ms`);
 
                 // Parse Crazyhouse drops (e.g. N@e4 or P@e4)
+                let payload;
                 if (move && move.includes('@')) {
                     const [pieceChar, square] = move.split('@');
                     const charMap = { 'p': 'pawn', 'n': 'knight', 'b': 'bishop', 'r': 'rook', 'q': 'queen' };
@@ -182,7 +254,7 @@ class ComputerPlayer {
                     const x = square.charCodeAt(0) - 97;
                     const y = 8 - parseInt(square[1], 10);
 
-                    callback({
+                    payload = {
                         move,
                         evaluation,
                         wdl,
@@ -190,10 +262,21 @@ class ComputerPlayer {
                         pieceType,
                         x,
                         y
-                    });
+                    };
                 } else {
-                    callback({ move, evaluation, wdl });
+                    payload = { move, evaluation, wdl };
                 }
+
+                const remainingWait = (move && move !== '(none)') ? Math.max(0, targetThinkTime - thinkingTime) : 0;
+                if (remainingWait > 0) {
+                    console.log(`[COMPUTER] Bestmove: ${move}, eval: ${evaluation}, search: ${thinkingTime}ms — waiting ${remainingWait}ms more (target: ${targetThinkTime}ms)`);
+                } else {
+                    console.log(`[COMPUTER] Bestmove: ${move}, eval: ${evaluation}, took: ${thinkingTime}ms`);
+                }
+
+                this._scheduleDelayedCallback(seq, remainingWait, () => {
+                    callback(payload);
+                });
             }
         });
     }
@@ -203,13 +286,25 @@ class ComputerPlayer {
      */
     getCrazyhouseMove(fen, reserve, callback, remainingTimeMs = 60000) {
         if (this.level <= 0) {
+            const seq = ++this._requestSeq;
+            this._clearArtificialThinkTimeout();
             if (!this.simpleEngine) {
                 const SimpleEngine = require('./SimpleEngine');
                 this.simpleEngine = new SimpleEngine();
             }
-            setTimeout(() => {
-                this.simpleEngine.getCrazyhouseMove(fen, reserve, callback, this.level);
-            }, 500);
+            const targetThinkTime = this.computeTargetThinkTime(remainingTimeMs, 'crazyhouse');
+            const calcStart = Date.now();
+            this.simpleEngine.getCrazyhouseMove(fen, reserve, (result) => {
+                if (seq !== this._requestSeq) return;
+                const calcTime = Date.now() - calcStart;
+                const waitTime = (result && result.move) ? Math.max(0, targetThinkTime - calcTime) : 0;
+                if (waitTime > 0) {
+                    console.log(`[COMPUTER] Crazyhouse level ${this.level}: calc took ${calcTime}ms, waiting ${waitTime}ms more (target: ${targetThinkTime}ms)`);
+                }
+                this._scheduleDelayedCallback(seq, waitTime, () => {
+                    callback(result);
+                });
+            }, this.level);
             return;
         }
 
@@ -217,6 +312,8 @@ class ComputerPlayer {
     }
 
     quit() {
+        this._requestSeq++;
+        this._clearArtificialThinkTimeout();
         sharedStockfish.cancelClient(this._clientId);
         this.pendingCallback = null;
         this.pendingRequest = null;
@@ -228,6 +325,8 @@ class ComputerPlayer {
     }
 
     resetForNewGame() {
+        this._requestSeq++;
+        this._clearArtificialThinkTimeout();
         sharedStockfish.cancelClient(this._clientId);
         this.clearPonderState();
         this.chess960Mode = false;
