@@ -16,18 +16,89 @@ class AccountStore {
         this.usersFilePath = options.usersFilePath || path.join(__dirname, '..', 'users.json');
         this.sessionsFilePath = options.sessionsFilePath || path.join(__dirname, '..', 'sessions.json');
         this.legacyUsersFiles = options.legacyUsersFiles || [];
+        this.legacySessionsFiles = options.legacySessionsFiles || [];
 
         this.accountsCol = null;
         this.sessionsCol = null;
 
         // Local fallback / cache maps
         this.localAccounts = new Map(); // lowerUsername -> account doc
-        this.localSessions = new Map(); // token -> { _id, username, lowerUsername, createdAt, lastSeenAt }
+        this.localSessions = new Map(); // token -> { _id, username, lowerUsername, createdAt, lastSeenAt, revoked, revokedAt }
+        this.revokedSessions = new Set(); // tokens explicitly logged out
 
         // Short-lived leaderboard cache to avoid hammering MongoDB under polling while keeping TAT & TAT 2 in sync
         this._leaderboardCache = null;
         this._leaderboardCacheTime = 0;
         this._leaderboardCacheTTL = 1500; // 1.5s
+    }
+
+    isDatabaseConnected() {
+        return Boolean(this.db && this.accountsCol && this.sessionsCol);
+    }
+
+    static _deriveSigningKey(passwordHash) {
+        return crypto
+            .createHash('sha256')
+            .update(`${AccountStore.SESSION_SECRET}:${passwordHash}`)
+            .digest();
+    }
+
+    static createSignedToken(accountDoc) {
+        if (!accountDoc || !accountDoc._id || !accountDoc.username || !accountDoc.passwordHash) {
+            return crypto.randomBytes(32).toString('hex');
+        }
+        const payload = {
+            u: accountDoc._id,
+            n: accountDoc.username,
+            iat: Date.now(),
+            jti: crypto.randomBytes(12).toString('hex')
+        };
+        const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+        const key = AccountStore._deriveSigningKey(accountDoc.passwordHash);
+        const sigB64 = crypto.createHmac('sha256', key).update(payloadB64).digest('base64url');
+        return `${AccountStore.SESSION_TOKEN_PREFIX}${payloadB64}.${sigB64}`;
+    }
+
+    static extractSignedTokenUsername(token) {
+        if (typeof token !== 'string' || !token.startsWith(AccountStore.SESSION_TOKEN_PREFIX)) {
+            return null;
+        }
+        const parts = token.split('.');
+        if (parts.length !== 3 || !parts[1] || !parts[2]) return null;
+        try {
+            const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+            if (!payload || typeof payload.u !== 'string' || !payload.u.trim()) return null;
+            return payload.u.trim().toLowerCase();
+        } catch (e) {
+            return null;
+        }
+    }
+
+    static verifySignedToken(token, accountDoc) {
+        if (typeof token !== 'string' || !token.startsWith(AccountStore.SESSION_TOKEN_PREFIX)) {
+            return null;
+        }
+        if (!accountDoc || !accountDoc._id || !accountDoc.passwordHash) {
+            return null;
+        }
+        const parts = token.split('.');
+        if (parts.length !== 3 || !parts[1] || !parts[2]) return null;
+        const [, payloadB64, sigB64] = parts;
+        try {
+            const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+            if (!payload || typeof payload.u !== 'string' || payload.u !== accountDoc._id) {
+                return null;
+            }
+            const key = AccountStore._deriveSigningKey(accountDoc.passwordHash);
+            const expectedB64 = crypto.createHmac('sha256', key).update(payloadB64).digest('base64url');
+            const actualBuf = Buffer.from(sigB64, 'utf8');
+            const expectedBuf = Buffer.from(expectedB64, 'utf8');
+            if (actualBuf.length !== expectedBuf.length) return null;
+            if (!crypto.timingSafeEqual(actualBuf, expectedBuf)) return null;
+            return payload;
+        } catch (e) {
+            return null;
+        }
     }
 
     setDatabase(db) {
@@ -89,6 +160,18 @@ class AccountStore {
         const totalPosition = Number(raw.totalPosition) || 0;
         const totalTournamentTimeMs = Math.max(0, Number(raw.totalTournamentTimeMs) || 0);
         const weightedPositionSum = Math.max(0, Number(raw.weightedPositionSum) || 0);
+        const trustedBrowserIds = [];
+        if (Array.isArray(raw.trustedBrowserIds)) {
+            const seen = new Set();
+            for (const id of raw.trustedBrowserIds) {
+                if (typeof id !== 'string') continue;
+                const trimmed = id.trim();
+                if (!trimmed || seen.has(trimmed)) continue;
+                seen.add(trimmed);
+                trustedBrowserIds.push(trimmed);
+            }
+        }
+        const cappedTrustedBrowserIds = trustedBrowserIds.slice(-25);
 
         return {
             _id: lower,
@@ -105,6 +188,7 @@ class AccountStore {
             totalPosition,
             totalTournamentTimeMs,
             weightedPositionSum,
+            trustedBrowserIds: cappedTrustedBrowserIds,
             createdAt: raw.createdAt || raw.lastLogin || now,
             lastLogin: raw.lastLogin || now,
             updatedAt: raw.updatedAt || now
@@ -177,6 +261,7 @@ class AccountStore {
                     totalPosition: doc.totalPosition,
                     totalTournamentTimeMs: doc.totalTournamentTimeMs || 0,
                     weightedPositionSum: doc.weightedPositionSum || 0,
+                    trustedBrowserIds: Array.isArray(doc.trustedBrowserIds) ? doc.trustedBrowserIds.slice(-25) : [],
                     createdAt: doc.createdAt,
                     lastLogin: doc.lastLogin,
                     updatedAt: doc.updatedAt
@@ -195,7 +280,15 @@ class AccountStore {
         try {
             const sessionsObj = {};
             for (const [token, sess] of this.localSessions.entries()) {
-                sessionsObj[token] = sess.username;
+                if (sess && sess.revoked) {
+                    sessionsObj[token] = {
+                        username: sess.username || '',
+                        revoked: true,
+                        revokedAt: sess.revokedAt || Date.now()
+                    };
+                } else if (sess && typeof sess.username === 'string') {
+                    sessionsObj[token] = sess.username;
+                }
             }
             const tmpSessions = `${this.sessionsFilePath}.tmp.${process.pid}`;
             fs.writeFileSync(tmpSessions, JSON.stringify(sessionsObj, null, 2), 'utf8');
@@ -205,6 +298,30 @@ class AccountStore {
                 console.error('[AccountStore] Error writing local sessions file:', err.message);
             }
         }
+    }
+
+    async _recordTrustedBrowserId(accountDoc, browserId) {
+        if (!accountDoc || !accountDoc._id || typeof browserId !== 'string') return;
+        const trimmed = browserId.trim();
+        if (!trimmed) return;
+        const existingIds = Array.isArray(accountDoc.trustedBrowserIds) ? accountDoc.trustedBrowserIds : [];
+        if (existingIds.includes(trimmed)) return;
+
+        const nextIds = [...existingIds, trimmed].slice(-25);
+        accountDoc.trustedBrowserIds = nextIds;
+        this.localAccounts.set(accountDoc._id, accountDoc);
+
+        if (this.accountsCol) {
+            try {
+                await this.accountsCol.updateOne(
+                    { _id: accountDoc._id },
+                    { $set: { trustedBrowserIds: nextIds } }
+                );
+            } catch (err) {
+                console.error('[AccountStore] _recordTrustedBrowserId DB error:', err.message);
+            }
+        }
+        this._writeLocalFiles();
     }
 
     async init(db = null) {
@@ -225,24 +342,51 @@ class AccountStore {
             }
         }
 
-        const parsedSessions = this._readJsonSafe(this.sessionsFilePath);
-        if (parsedSessions && typeof parsedSessions === 'object') {
+        const candidateSessionFiles = [this.sessionsFilePath, ...this.legacySessionsFiles];
+        for (const file of candidateSessionFiles) {
+            const parsedSessions = this._readJsonSafe(file);
+            if (!parsedSessions || typeof parsedSessions !== 'object') continue;
             const now = Date.now();
-            for (const [token, username] of Object.entries(parsedSessions)) {
-                if (!token || typeof username !== 'string') continue;
-                this.localSessions.set(token, {
-                    _id: token,
-                    username,
-                    lowerUsername: username.toLowerCase(),
-                    createdAt: now,
-                    lastSeenAt: now
-                });
+            for (const [token, entry] of Object.entries(parsedSessions)) {
+                if (!token) continue;
+                if (typeof entry === 'string') {
+                    if (!this.localSessions.has(token)) {
+                        this.localSessions.set(token, {
+                            _id: token,
+                            username: entry,
+                            lowerUsername: entry.toLowerCase(),
+                            createdAt: now,
+                            lastSeenAt: now,
+                            revoked: false
+                        });
+                    }
+                } else if (entry && typeof entry === 'object') {
+                    const isRevoked = Boolean(entry.revoked);
+                    const uname = typeof entry.username === 'string' ? entry.username : '';
+                    const doc = {
+                        _id: token,
+                        username: uname,
+                        lowerUsername: uname.toLowerCase(),
+                        createdAt: entry.createdAt || now,
+                        lastSeenAt: entry.lastSeenAt || now,
+                        revoked: isRevoked,
+                        ...(isRevoked ? { revokedAt: entry.revokedAt || now } : {})
+                    };
+                    if (isRevoked) {
+                        this.revokedSessions.add(token);
+                        this.localSessions.set(token, doc);
+                    } else if (uname && !this.localSessions.has(token)) {
+                        this.localSessions.set(token, doc);
+                    }
+                }
             }
         }
 
         // 2. If MongoDB is connected, migrate any legacy blobs & local accounts into `accounts` / `account_sessions`
         if (this.db && this.accountsCol && this.sessionsCol) {
             try {
+                const accountOps = [];
+
                 // Migrate legacy `users` collection `{ _id: 'usersData', data: {...} }`
                 const legacyUsersDoc = await this.db.collection('users').findOne({ _id: 'usersData' });
                 if (legacyUsersDoc && legacyUsersDoc.data && typeof legacyUsersDoc.data === 'object') {
@@ -250,23 +394,33 @@ class AccountStore {
                         if (!uname || !udata || typeof udata !== 'object' || !udata.passwordHash) continue;
                         const doc = AccountStore.normalizeLegacyUser(uname, udata);
                         if (doc._id) {
-                            await this.accountsCol.updateOne(
-                                { _id: doc._id },
-                                { $setOnInsert: doc },
-                                { upsert: true }
-                            );
+                            accountOps.push({
+                                updateOne: {
+                                    filter: { _id: doc._id },
+                                    update: { $setOnInsert: doc },
+                                    upsert: true
+                                }
+                            });
                         }
                     }
                 }
 
                 // Also ensure any local JSON accounts are present in MongoDB without overwriting newer DB records
                 for (const doc of this.localAccounts.values()) {
-                    await this.accountsCol.updateOne(
-                        { _id: doc._id },
-                        { $setOnInsert: doc },
-                        { upsert: true }
-                    );
+                    accountOps.push({
+                        updateOne: {
+                            filter: { _id: doc._id },
+                            update: { $setOnInsert: doc },
+                            upsert: true
+                        }
+                    });
                 }
+
+                if (accountOps.length > 0) {
+                    await this.accountsCol.bulkWrite(accountOps, { ordered: false });
+                }
+
+                const sessionOps = [];
 
                 // Migrate legacy `sessions` collection `{ _id: 'sessionsData', data: {...} }`
                 const legacySessionsDoc = await this.db.collection('sessions').findOne({ _id: 'sessionsData' });
@@ -274,28 +428,53 @@ class AccountStore {
                     const now = Date.now();
                     for (const [token, username] of Object.entries(legacySessionsDoc.data)) {
                         if (!token || typeof username !== 'string') continue;
-                        await this.sessionsCol.updateOne(
-                            { _id: token },
-                            {
-                                $setOnInsert: {
-                                    _id: token,
-                                    username,
-                                    lowerUsername: username.toLowerCase(),
-                                    createdAt: now,
-                                    lastSeenAt: now
-                                }
-                            },
-                            { upsert: true }
-                        );
+                        sessionOps.push({
+                            updateOne: {
+                                filter: { _id: token },
+                                update: {
+                                    $setOnInsert: {
+                                        _id: token,
+                                        username,
+                                        lowerUsername: username.toLowerCase(),
+                                        createdAt: now,
+                                        lastSeenAt: now
+                                    }
+                                },
+                                upsert: true
+                            }
+                        });
                     }
                 }
 
                 for (const [token, sess] of this.localSessions.entries()) {
-                    await this.sessionsCol.updateOne(
-                        { _id: token },
-                        { $setOnInsert: sess },
-                        { upsert: true }
-                    );
+                    if (sess && sess.revoked) {
+                        sessionOps.push({
+                            updateOne: {
+                                filter: { _id: token },
+                                update: {
+                                    $set: {
+                                        username: sess.username || '',
+                                        lowerUsername: (sess.username || '').toLowerCase(),
+                                        revoked: true,
+                                        revokedAt: sess.revokedAt || Date.now()
+                                    }
+                                },
+                                upsert: true
+                            }
+                        });
+                    } else if (sess && sess.username) {
+                        sessionOps.push({
+                            updateOne: {
+                                filter: { _id: token },
+                                update: { $setOnInsert: sess },
+                                upsert: true
+                            }
+                        });
+                    }
+                }
+
+                if (sessionOps.length > 0) {
+                    await this.sessionsCol.bulkWrite(sessionOps, { ordered: false });
                 }
 
                 // Warm local cache from MongoDB
@@ -308,12 +487,18 @@ class AccountStore {
 
                 const allSessions = await this.sessionsCol.find({}).toArray();
                 this.localSessions.clear();
+                this.revokedSessions.clear();
                 for (const sess of allSessions) {
-                    if (sess && sess._id && sess.username) {
+                    if (!sess || !sess._id) continue;
+                    if (sess.revoked) {
+                        this.revokedSessions.add(sess._id);
+                        this.localSessions.set(sess._id, sess);
+                    } else if (sess.username) {
                         this.localSessions.set(sess._id, sess);
                     }
                 }
 
+                this._writeLocalFiles();
                 console.log(`[AccountStore] Initialized with MongoDB (${this.localAccounts.size} permanent accounts, ${this.localSessions.size} active sessions).`);
             } catch (err) {
                 console.error('[AccountStore] MongoDB init/migration error:', err);
@@ -346,7 +531,7 @@ class AccountStore {
         return this.localAccounts.get(lower) || null;
     }
 
-    async signup(username, password) {
+    async signup(username, password, browserId = null) {
         if (!username || typeof username !== 'string' || !password || typeof password !== 'string') {
             return { success: false, error: 'Username and password required' };
         }
@@ -367,6 +552,7 @@ class AccountStore {
             return { success: false, error: `The username "${existing.username}" is already registered. Please log in or choose a different username.`, alreadyRegistered: true };
         }
 
+        const trimmedBrowserId = (typeof browserId === 'string' && browserId.trim()) ? browserId.trim() : null;
         const now = Date.now();
         const accountDoc = {
             _id: lower,
@@ -383,6 +569,7 @@ class AccountStore {
             totalPosition: 0,
             totalTournamentTimeMs: 0,
             weightedPositionSum: 0,
+            trustedBrowserIds: trimmedBrowserId ? [trimmedBrowserId] : [],
             createdAt: now,
             lastLogin: now,
             updatedAt: now
@@ -401,9 +588,9 @@ class AccountStore {
         }
 
         this.localAccounts.set(lower, accountDoc);
-        const token = await this._createSession(accountDoc.username);
+        const token = await this._createSession(accountDoc, trimmedBrowserId);
         this._invalidateCache();
-        if (!this.accountsCol) this._writeLocalFiles();
+        this._writeLocalFiles();
 
         const stats = AccountStore.formatPublicStats(accountDoc);
         return {
@@ -415,7 +602,7 @@ class AccountStore {
         };
     }
 
-    async login(username, password) {
+    async login(username, password, browserId = null) {
         if (!username || !password) {
             return { success: false, error: 'Missing credentials', status: 400 };
         }
@@ -430,6 +617,7 @@ class AccountStore {
             return { success: false, error: 'Invalid username or password', status: 401 };
         }
 
+        const trimmedBrowserId = (typeof browserId === 'string' && browserId.trim()) ? browserId.trim() : null;
         const now = Date.now();
         accountDoc.lastLogin = now;
         accountDoc.updatedAt = now;
@@ -437,6 +625,13 @@ class AccountStore {
         if (needsUpgrade) {
             accountDoc.passwordHash = AccountStore.hashPassword(password);
             updates.passwordHash = accountDoc.passwordHash;
+        }
+        if (trimmedBrowserId) {
+            const existingIds = Array.isArray(accountDoc.trustedBrowserIds) ? accountDoc.trustedBrowserIds : [];
+            if (!existingIds.includes(trimmedBrowserId)) {
+                accountDoc.trustedBrowserIds = [...existingIds, trimmedBrowserId].slice(-25);
+                updates.trustedBrowserIds = accountDoc.trustedBrowserIds;
+            }
         }
 
         this.localAccounts.set(accountDoc._id, accountDoc);
@@ -446,11 +641,10 @@ class AccountStore {
             } catch (err) {
                 console.error('[AccountStore] login update DB error:', err.message);
             }
-        } else {
-            this._writeLocalFiles();
         }
+        this._writeLocalFiles();
 
-        const token = await this._createSession(accountDoc.username);
+        const token = await this._createSession(accountDoc, trimmedBrowserId);
         const stats = AccountStore.formatPublicStats(accountDoc);
         return {
             success: true,
@@ -461,48 +655,170 @@ class AccountStore {
         };
     }
 
-    async _createSession(actualUsername) {
-        const token = crypto.randomBytes(32).toString('hex');
+    async _createSession(accountDocOrUsername, browserId = null) {
+        let accountDoc = null;
+        let actualUsername = '';
+        if (accountDocOrUsername && typeof accountDocOrUsername === 'object') {
+            accountDoc = accountDocOrUsername;
+            actualUsername = accountDoc.username;
+        } else if (typeof accountDocOrUsername === 'string') {
+            actualUsername = accountDocOrUsername;
+            accountDoc = this.localAccounts.get(actualUsername.toLowerCase()) || null;
+        }
+
+        const token = (accountDoc && accountDoc.passwordHash)
+            ? AccountStore.createSignedToken(accountDoc)
+            : crypto.randomBytes(32).toString('hex');
         const now = Date.now();
+        const trimmedBrowserId = (typeof browserId === 'string' && browserId.trim()) ? browserId.trim() : null;
         const sessionDoc = {
             _id: token,
             username: actualUsername,
             lowerUsername: actualUsername.toLowerCase(),
             createdAt: now,
-            lastSeenAt: now
+            lastSeenAt: now,
+            revoked: false,
+            ...(trimmedBrowserId ? { browserId: trimmedBrowserId } : {})
         };
+        this.revokedSessions.delete(token);
         this.localSessions.set(token, sessionDoc);
 
         if (this.sessionsCol) {
             try {
-                await this.sessionsCol.insertOne(sessionDoc);
+                await this.sessionsCol.updateOne(
+                    { _id: token },
+                    { $set: sessionDoc },
+                    { upsert: true }
+                );
             } catch (err) {
                 console.error('[AccountStore] _createSession DB error:', err.message);
             }
-        } else {
-            this._writeLocalFiles();
         }
+        this._writeLocalFiles();
         return token;
     }
 
-    async getSessionUser(token) {
-        if (!token || typeof token !== 'string') return null;
+    async resolveSession(token, options = {}) {
+        const { username = null, browserId = null, tournamentBrowserOwner = null } = options || {};
+        if (!token || typeof token !== 'string') {
+            return { user: null, token: null, renewed: false, revoked: false, dbUnavailable: false };
+        }
+
+        let dbError = false;
         let sess = this.localSessions.get(token) || null;
+
+        if (this.revokedSessions.has(token) || (sess && sess.revoked)) {
+            return { user: null, token: null, renewed: false, revoked: true, dbUnavailable: false };
+        }
 
         if (!sess && this.sessionsCol) {
             try {
                 sess = await this.sessionsCol.findOne({ _id: token });
-                if (sess && sess.username) {
-                    this.localSessions.set(token, sess);
+                if (sess) {
+                    if (sess.revoked) {
+                        this.revokedSessions.add(token);
+                        this.localSessions.set(token, sess);
+                        return { user: null, token: null, renewed: false, revoked: true, dbUnavailable: false };
+                    }
+                    if (sess.username) {
+                        this.localSessions.set(token, sess);
+                    }
                 }
             } catch (err) {
-                console.error('[AccountStore] getSessionUser DB error:', err.message);
+                dbError = true;
+                console.error('[AccountStore] resolveSession DB error:', err.message);
             }
         }
 
-        if (!sess || !sess.username) return null;
-        const userDoc = await this.getUserByUsername(sess.username);
-        return userDoc;
+        // 1. Active session record found
+        if (sess && !sess.revoked && sess.username) {
+            const userDoc = await this.getUserByUsername(sess.username);
+            if (userDoc) {
+                if (browserId) await this._recordTrustedBrowserId(userDoc, browserId);
+                if (!token.startsWith(AccountStore.SESSION_TOKEN_PREFIX)) {
+                    const newToken = await this._createSession(userDoc, browserId);
+                    return { user: userDoc, token: newToken, renewed: true, revoked: false, dbUnavailable: false };
+                }
+                return { user: userDoc, token, renewed: false, revoked: false, dbUnavailable: false };
+            }
+        }
+
+        // 2. Self-verifying permanent signed token recovery
+        if (token.startsWith(AccountStore.SESSION_TOKEN_PREFIX)) {
+            const claimedLower = AccountStore.extractSignedTokenUsername(token);
+            const userDoc = claimedLower ? await this.getUserByUsername(claimedLower) : null;
+            if (userDoc && AccountStore.verifySignedToken(token, userDoc)) {
+                const now = Date.now();
+                const trimmedBrowserId = (typeof browserId === 'string' && browserId.trim()) ? browserId.trim() : null;
+                const sessionDoc = {
+                    _id: token,
+                    username: userDoc.username,
+                    lowerUsername: userDoc._id,
+                    createdAt: now,
+                    lastSeenAt: now,
+                    revoked: false,
+                    ...(trimmedBrowserId ? { browserId: trimmedBrowserId } : {})
+                };
+                this.localSessions.set(token, sessionDoc);
+                if (this.sessionsCol) {
+                    try {
+                        await this.sessionsCol.updateOne(
+                            { _id: token },
+                            { $set: sessionDoc },
+                            { upsert: true }
+                        );
+                    } catch (err) {
+                        console.error('[AccountStore] resolveSession re-persist DB error:', err.message);
+                    }
+                }
+                this._writeLocalFiles();
+                if (trimmedBrowserId) await this._recordTrustedBrowserId(userDoc, trimmedBrowserId);
+                return { user: userDoc, token, renewed: true, revoked: false, dbUnavailable: false };
+            }
+        }
+
+        // 3. Legacy MongoDB `sessions` blob fallback for pre-AccountStore opaque tokens
+        if (this.db && !token.startsWith(AccountStore.SESSION_TOKEN_PREFIX)) {
+            try {
+                const legacyDoc = await this.db.collection('sessions').findOne({ _id: 'sessionsData' });
+                const legacyUsername = legacyDoc && legacyDoc.data ? legacyDoc.data[token] : null;
+                if (legacyUsername && typeof legacyUsername === 'string') {
+                    const userDoc = await this.getUserByUsername(legacyUsername);
+                    if (userDoc) {
+                        if (browserId) await this._recordTrustedBrowserId(userDoc, browserId);
+                        const newToken = await this._createSession(userDoc, browserId);
+                        return { user: userDoc, token: newToken, renewed: true, revoked: false, dbUnavailable: false };
+                    }
+                }
+            } catch (err) {
+                dbError = true;
+                console.error('[AccountStore] resolveSession legacy DB error:', err.message);
+            }
+        }
+
+        // 4. Trusted-browser silent renewal (non-revoked token lost on a verified browser)
+        if (typeof username === 'string' && username.trim() && typeof browserId === 'string' && browserId.trim()) {
+            const trimmedBrowserId = browserId.trim();
+            const userDoc = await this.getUserByUsername(username);
+            if (userDoc) {
+                const isTrustedBrowser = Array.isArray(userDoc.trustedBrowserIds) && userDoc.trustedBrowserIds.includes(trimmedBrowserId);
+                const matchesTournamentOwner = typeof tournamentBrowserOwner === 'string' && tournamentBrowserOwner.toLowerCase() === userDoc._id;
+                if (isTrustedBrowser || matchesTournamentOwner) {
+                    if (matchesTournamentOwner && !isTrustedBrowser) {
+                        await this._recordTrustedBrowserId(userDoc, trimmedBrowserId);
+                    }
+                    const newToken = await this._createSession(userDoc, trimmedBrowserId);
+                    return { user: userDoc, token: newToken, renewed: true, revoked: false, dbUnavailable: false };
+                }
+            }
+        }
+
+        return { user: null, token: null, renewed: false, revoked: false, dbUnavailable: Boolean(dbError) };
+    }
+
+    async getSessionUser(token) {
+        const res = await this.resolveSession(token);
+        return res.user;
     }
 
     async logout(token) {
@@ -515,18 +831,40 @@ class AccountStore {
                 // ignore
             }
         }
-        this.localSessions.delete(token);
+
+        let username = (sess && sess.username) ? sess.username : null;
+        if (!username && token.startsWith(AccountStore.SESSION_TOKEN_PREFIX)) {
+            const claimedLower = AccountStore.extractSignedTokenUsername(token);
+            const userDoc = claimedLower ? await this.getUserByUsername(claimedLower) : null;
+            if (userDoc && AccountStore.verifySignedToken(token, userDoc)) {
+                username = userDoc.username;
+            }
+        }
+
+        const now = Date.now();
+        const revokedDoc = {
+            _id: token,
+            username: username || '',
+            lowerUsername: (username || '').toLowerCase(),
+            revoked: true,
+            revokedAt: now
+        };
+        this.revokedSessions.add(token);
+        this.localSessions.set(token, revokedDoc);
 
         if (this.sessionsCol) {
             try {
-                await this.sessionsCol.deleteOne({ _id: token });
+                await this.sessionsCol.updateOne(
+                    { _id: token },
+                    { $set: revokedDoc },
+                    { upsert: true }
+                );
             } catch (err) {
                 console.error('[AccountStore] logout DB error:', err.message);
             }
-        } else {
-            this._writeLocalFiles();
         }
-        return sess ? sess.username : null;
+        this._writeLocalFiles();
+        return username || null;
     }
 
     /**
@@ -689,5 +1027,8 @@ class AccountStore {
         return leaderboard;
     }
 }
+
+AccountStore.SESSION_TOKEN_PREFIX = 'tat1.';
+AccountStore.SESSION_SECRET = process.env.SESSION_SECRET || 'tat-shared-permanent-session-v1';
 
 module.exports = AccountStore;

@@ -6,6 +6,7 @@ services:
     rootDir: web
     buildCommand: npm install
     startCommand: npm start
+    healthCheckPath: /healthz
     envVars:
       - key: EMAIL_PASSWORD
         sync: false

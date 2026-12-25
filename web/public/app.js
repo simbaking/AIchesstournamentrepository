@@ -430,10 +430,9 @@ async function restorePreviousTournamentSetup() {
         if (saved) {
             const humanToRestore = isLoggedIn ? authUsername : (saved.lastHumanPlayer || '').trim();
             if (humanToRestore && !liveNames.has(humanToRestore.toLowerCase())) {
-                const headers = { 'Content-Type': 'application/json' };
-                if (isLoggedIn) {
-                    headers['Authorization'] = `Bearer ${authToken}`;
-                }
+                const headers = isLoggedIn
+                    ? getAuthHeaders({ 'Content-Type': 'application/json' })
+                    : { 'Content-Type': 'application/json' };
                 const res = await fetch(`${API_URL}/api/register`, {
                     method: 'POST',
                     headers,
@@ -446,11 +445,16 @@ async function restorePreviousTournamentSetup() {
                 });
                 const data = await res.json();
                 if (res.ok) {
+                    applyRenewedToken(data);
                     const finalName = data.name || humanToRestore;
                     localStorage.setItem(STORAGE_KEY, finalName);
                     myPlayerName = finalName;
                     liveNames.add(finalName.toLowerCase());
                     restoredCount++;
+                } else if (res.status === 401 && (data.revoked || data.sessionNeedsRefresh)) {
+                    const prevUsername = authUsername;
+                    promptSessionRefresh(prevUsername, data.error || 'Please sign in to continue.');
+                    return;
                 } else if (data.existingPlayer) {
                     localStorage.setItem(STORAGE_KEY, data.existingPlayer);
                     myPlayerName = data.existingPlayer;
@@ -1221,11 +1225,8 @@ registerForm.addEventListener('submit', async (e) => {
     }
 
     try {
-        const headers = { 'Content-Type': 'application/json' };
-        if (typeof authToken !== 'undefined' && authToken) {
-            headers['Authorization'] = `Bearer ${authToken}`;
-        }
-        
+        const headers = getAuthHeaders({ 'Content-Type': 'application/json' });
+
         const response = await fetch(`${API_URL}/api/register`, {
             method: 'POST',
             headers: headers,
@@ -1235,6 +1236,7 @@ registerForm.addEventListener('submit', async (e) => {
         const data = await response.json();
 
         if (response.ok) {
+            applyRenewedToken(data);
             const playerType = isComputer ? ` (Computer Level ${level})` : '';
             const okMsg = `${data.message}${playerType}`;
             showMessage(escapeHtml(okMsg), 'success');
@@ -1257,6 +1259,10 @@ registerForm.addEventListener('submit', async (e) => {
             if (typeof updateAuthUI === 'function') updateAuthUI();
             // Wait a moment for server to update before fetching status
             setTimeout(updateStatus, 300);
+        } else if (response.status === 401 && (data.revoked || data.sessionNeedsRefresh)) {
+            const prevUsername = authUsername;
+            promptSessionRefresh(prevUsername, data.error || 'Please sign in to continue.');
+            return;
         } else {
             const errMsg = data.error || 'Error registering player';
             showMessage(escapeHtml(errMsg), 'error');
@@ -1980,25 +1986,90 @@ function clearAuthSession() {
     updateAuthUI();
 }
 
+function getAuthHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (typeof authToken !== 'undefined' && authToken) {
+        headers['Authorization'] = `Bearer ${authToken}`;
+    }
+    if (typeof authUsername !== 'undefined' && authUsername) {
+        headers['X-Auth-Username'] = authUsername;
+    }
+    const browserId = (typeof getBrowserId === 'function')
+        ? getBrowserId()
+        : (typeof myBrowserId !== 'undefined' ? myBrowserId : '');
+    if (browserId) {
+        headers['X-Browser-Id'] = browserId;
+    }
+    return headers;
+}
+
+function applyRenewedToken(data) {
+    if (!data) return;
+    let changed = false;
+    if (data.token && data.token !== authToken) {
+        authToken = data.token;
+        localStorage.setItem('authToken', authToken);
+        changed = true;
+    }
+    if (data.username) {
+        authUsername = data.username;
+        localStorage.setItem('authUsername', authUsername);
+        changed = true;
+    }
+    if (data.elo !== undefined && data.elo !== null) {
+        authElo = data.elo;
+        localStorage.setItem('authElo', authElo);
+        changed = true;
+    }
+    if (data.stats) {
+        authStats = data.stats;
+        localStorage.setItem('authStats', JSON.stringify(authStats));
+        changed = true;
+    }
+    if (changed && typeof updateAuthUI === 'function') {
+        updateAuthUI();
+    }
+}
+
+function promptSessionRefresh(prefillUsername, message) {
+    clearAuthSession();
+    const usernameInput = document.getElementById('auth-username');
+    const passwordInput = document.getElementById('auth-password');
+    if (usernameInput && prefillUsername) {
+        usernameInput.value = prefillUsername;
+    }
+    const menu = document.getElementById('account-menu');
+    if (menu) menu.classList.add('show');
+    const msg = message || 'Please sign in once to refresh your permanent session.';
+    if (typeof showMessage === 'function') {
+        showMessage(escapeHtml(msg), 'error');
+    }
+    if (typeof authFeedback !== 'undefined' && authFeedback && typeof showInlineFeedback === 'function') {
+        showInlineFeedback(authFeedback, msg, 'error');
+    }
+    if (passwordInput) {
+        setTimeout(() => passwordInput.focus(), 50);
+    }
+}
+
 async function syncCurrentAccount() {
     if (!authToken) return;
     try {
         const res = await fetch(`${API_URL}/api/me`, {
-            headers: { 'Authorization': `Bearer ${authToken}` }
+            headers: getAuthHeaders()
         });
         if (res.status === 401) {
-            clearAuthSession();
+            let errData = null;
+            try { errData = await res.json(); } catch (e) { /* ignore */ }
+            if (errData && errData.revoked === true) {
+                clearAuthSession();
+            }
             return;
         }
         if (res.ok) {
             const data = await res.json();
             if (data && data.success) {
-                authUsername = data.username;
-                authElo = data.elo;
-                authStats = data.stats || authStats;
-                localStorage.setItem('authUsername', authUsername);
-                localStorage.setItem('authElo', authElo);
-                if (authStats) localStorage.setItem('authStats', JSON.stringify(authStats));
+                applyRenewedToken(data);
                 updateAuthUI();
             }
         }

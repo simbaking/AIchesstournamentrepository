@@ -191,7 +191,7 @@ class Atomic extends BaseVariant {
         return { explodedPieces, kingExploded };
     }
 
-    executeCapture(startX, startY, endX, endY, piece, capturedPiece) {
+    executeCapture(startX, startY, endX, endY, piece, capturedPiece, isEnPassant = false) {
         if (!capturedPiece) return { handled: false };
 
         const explosion = this.performExplosion(endX, endY, piece.isWhite);
@@ -212,18 +212,23 @@ class Atomic extends BaseVariant {
             this.game.capturedByBlack.push({ type: capturedPiece.type, isWhite: true });
         }
 
+        const historyEntry = {
+            startX, startY, endX, endY,
+            player: piece.isWhite ? this.game.player1 : this.game.player2,
+            atomic: true,
+            explosionSquare: { x: endX, y: endY }
+        };
+        if (isEnPassant) {
+            historyEntry.enPassant = true;
+        }
+
         if (explosion.kingExploded) {
             const winnerIsWhite = explosion.kingExploded === 'black';
             this.game.isGameOver = true;
             this.game.winner = winnerIsWhite ? this.game.player1 : this.game.player2;
             this.game.termination = 'atomic_explosion';
             
-            this.game.moveHistory.push({
-                startX, startY, endX, endY,
-                player: this.game.getCurrentPlayer(),
-                atomic: true,
-                explosionSquare: { x: endX, y: endY }
-            });
+            this.game.moveHistory.push(historyEntry);
 
             if (this.game.onGameOver) {
                 this.game.onGameOver({ winner: this.game.winner, reason: 'atomic_explosion' });
@@ -237,12 +242,7 @@ class Atomic extends BaseVariant {
             };
         }
 
-        this.game.moveHistory.push({
-            startX, startY, endX, endY,
-            player: this.game.getCurrentPlayer(),
-            atomic: true,
-            explosionSquare: { x: endX, y: endY }
-        });
+        this.game.moveHistory.push(historyEntry);
 
         return { handled: true };
     }

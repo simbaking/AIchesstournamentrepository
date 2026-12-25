@@ -281,7 +281,7 @@ class ChessGame {
         console.log(`[KungFu] Starting computer loop for ${color}`);
 
         const makeNextMove = () => {
-            if (this.isGameOver) {
+            if (this.isGameOver || this._cleanedUp) {
                 console.log(`[KungFu] Game over, stopping ${color} loop`);
                 return;
             }
@@ -295,7 +295,7 @@ class ChessGame {
             const waitTime = Math.floor(thinkTime * 2.5);  // 2.5x multiplier like standard games
 
             computer.getBestMove(fen, (result) => {
-                if (this.isGameOver) return;
+                if (this.isGameOver || this._cleanedUp) return;
 
                 const bestMove = result.move;
                 if (!bestMove) {
@@ -432,7 +432,7 @@ class ChessGame {
         game.lastMoveTime = Date.now();
 
         game.board = Board.fromJSON(data.board);
-        game.moveHistory = data.moveHistory;
+        game.moveHistory = Array.isArray(data.moveHistory) ? data.moveHistory : [];
         game.capturedByWhite = data.capturedByWhite;
         game.capturedByBlack = data.capturedByBlack;
         game.whitePlayerType = data.whitePlayerType;
@@ -863,24 +863,31 @@ class ChessGame {
                     }
                 }
 
+                let handledByVariant = false;
                 if (this.variantStrategy.executeCapture) {
-                    const captureResult = this.variantStrategy.executeCapture(startX, startY, endX, endY, piece, capturedPawnForEnPassant);
-                    if (captureResult.handled && captureResult.gameOver) {
-                        return captureResult;
+                    const captureResult = this.variantStrategy.executeCapture(startX, startY, endX, endY, piece, capturedPawnForEnPassant, true);
+                    if (captureResult.handled) {
+                        handledByVariant = true;
+                        if (captureResult.gameOver) {
+                            return captureResult;
+                        }
                     }
                 }
 
-                this.moveHistory.push({
-                    startX,
-                    startY,
-                    endX,
-                    endY,
-                    player: this.getCurrentPlayer(),
-                    enPassant: true
-                });
+                if (!handledByVariant) {
+                    this.moveHistory.push({
+                        startX,
+                        startY,
+                        endX,
+                        endY,
+                        player: piece.isWhite ? this.player1 : this.player2,
+                        enPassant: true
+                    });
+                }
             } else {
                 // Normal move - store any piece at destination
                 capturedPiece = this.board.getPiece(endX, endY);
+                const wasPawn = piece && piece.type === 'pawn';
 
                 // Execute normal move
                 const result = this.board.movePiece(startX, startY, endX, endY, promotionPiece);
@@ -925,10 +932,10 @@ class ChessGame {
                     }
 
                     // Include promotionPiece if this was a promotion
-                    const historyEntry = { startX, startY, endX, endY, player: this.getCurrentPlayer() };
-                    if (piece && piece.type !== 'pawn' && this.board.getPiece(endX, endY)?.wasPromoted) {
+                    const historyEntry = { startX, startY, endX, endY, player: piece.isWhite ? this.player1 : this.player2 };
+                    if (wasPawn && ((piece.isWhite && endY === 0) || (!piece.isWhite && endY === 7))) {
                         // Piece was just promoted by board.movePiece - record what it became
-                        historyEntry.promotionPiece = this.board.getPiece(endX, endY).type;
+                        historyEntry.promotionPiece = this.board.getPiece(endX, endY)?.type || promotionPiece;
                     }
                     this.moveHistory.push(historyEntry);
                 }
@@ -1132,15 +1139,21 @@ class ChessGame {
 
                         // Add artificial thinking delay.
                         // Level -1 (random): proportional delay + 1s bonus, matching ComputerPlayer.js formula.
-                        // Level 0: proportional to remaining time to simulate a "slow" player.
+                        // Level 0: proportional to remaining time with a non-instant clock-aware minimum floor.
+                        const safeTimeRemaining = (typeof currentTimeRemaining === 'number' && Number.isFinite(currentTimeRemaining) && currentTimeRemaining >= 0)
+                            ? currentTimeRemaining
+                            : 60000;
                         let thinkDelay;
                         if (computer.level === -1) {
                             const divisor = this.variantStrategy.hasCooldowns() ? 1000 : 250;
-                            thinkDelay = Math.min(3000, Math.max(100, Math.floor(currentTimeRemaining / divisor) * 2) + 1000);
+                            thinkDelay = Math.min(3000, Math.max(100, Math.floor(safeTimeRemaining / divisor) * 2) + 1000);
                         } else {
                             const divisor = this.variantStrategy.hasCooldowns() ? 1000 : 250;
-                            const consistencyTime = Math.max(50, Math.floor(currentTimeRemaining / divisor));
-                            thinkDelay = Math.min(2500, consistencyTime * 5);
+                            const consistencyTime = Math.max(50, Math.floor(safeTimeRemaining / divisor));
+                            const minTarget = typeof computer.computeTargetThinkTime === 'function'
+                                ? computer.computeTargetThinkTime(safeTimeRemaining, this.variant)
+                                : 600;
+                            thinkDelay = Math.min(2500, Math.max(minTarget, consistencyTime * 5));
                         }
                         console.log(`[COMPUTER] Level ${computer.level}: Selected move ${bestMove}, thinking for ${thinkDelay}ms`);
 
@@ -1318,9 +1331,11 @@ class ChessGame {
         // Don't offer if already offered recently (simple check to avoid spam, though state is tracked elsewhere)
         if (this.drawOfferedBy) return false;
 
+        const hasWdl = Boolean(wdl && (wdl.w + wdl.d + wdl.l > 0));
+
         // WDL Check: If it's more likely that the position won't go our way (Loss + Draw > Win)
         // OR if Draw is extremely likely (>50% / 500 per mille)
-        if (wdl && (wdl.l + wdl.d > wdl.w || wdl.d > 500)) {
+        if (hasWdl && (wdl.l + wdl.d > wdl.w || wdl.d > 500)) {
             // High chance to offer draw since the engine itself sees a draw/loss as likely
             if (Math.random() < 0.15) return true;
         }
@@ -1328,7 +1343,7 @@ class ChessGame {
         // Favorable but unlikely to convert:
         // Position is equal or in our favor (evaluation >= -50), but WDL win probability is low
         // AND we are handicapped by low time, low skill level, or a much stronger opponent.
-        if (evaluation >= -50 && wdl && wdl.w < wdl.d + wdl.l) {
+        if (evaluation >= -50 && hasWdl && wdl.w < wdl.d + wdl.l) {
             const lowTime = this.timeControlMs > 0 && myTime < 30000;
             const outmatched = oppElo > myElo + 100;
             const lowLevel = level < 10;

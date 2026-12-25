@@ -21,10 +21,22 @@ class KungFu extends BaseVariant {
     handleKingCapture(fromFile, fromRank, toFile, toRank, targetPiece, isWhite) {
         if (targetPiece && targetPiece.type === 'king') {
             this.game.board.movePiece(fromFile, fromRank, toFile, toRank);
+            this.game.moveHistory.push({
+                startX: fromFile,
+                startY: fromRank,
+                endX: toFile,
+                endY: toRank,
+                player: isWhite ? this.game.player1 : this.game.player2
+            });
             this.game.isGameOver = true;
             this.game.winner = isWhite ? this.game.player1 : this.game.player2;
             this.game.termination = 'king_capture';
-            this.game.onGameOver({ winner: this.game.winner, reason: 'king_capture' });
+            if (this.game.onGameOver) {
+                this.game.onGameOver({ winner: this.game.winner, reason: 'king_capture' });
+            }
+            if (this.game.cleanup) {
+                this.game.cleanup();
+            }
             return true;
         }
         return false;

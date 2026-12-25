@@ -7,15 +7,21 @@ let db;
 let tournamentStateCollection;
 let issuesCollection;
 const mongoUri = process.env.MONGODB_URI;
+let lastDbConnectAttempt = 0;
+let dbConnectPromise = null;
 
-async function connectDB() {
+async function connectDB(options = {}) {
     if (!mongoUri) {
         console.error('[DB] No MONGODB_URI found.');
         return false;
     }
+    lastDbConnectAttempt = Date.now();
     try {
-        dbClient = new MongoClient(mongoUri);
-        await dbClient.connect();
+        const client = new MongoClient(mongoUri, {
+            serverSelectionTimeoutMS: options.serverSelectionTimeoutMS || 10000
+        });
+        await client.connect();
+        dbClient = client;
         db = dbClient.db('chessDB');
         tournamentStateCollection = db.collection('tournament_state');
         issuesCollection = db.collection('issues');
@@ -23,8 +29,32 @@ async function connectDB() {
         return true;
     } catch (err) {
         console.error('[DB] Failed to connect to MongoDB', err);
+        dbClient = null;
+        db = null;
         return false;
     }
+}
+
+async function ensureDBConnected() {
+    if (db) return true;
+    if (!mongoUri) return false;
+    if (dbConnectPromise) return dbConnectPromise;
+    if (Date.now() - lastDbConnectAttempt < 30000) return false;
+
+    dbConnectPromise = (async () => {
+        try {
+            const connected = await connectDB({ serverSelectionTimeoutMS: 5000 });
+            if (connected && db) {
+                await accountStore.init(db);
+                return true;
+            }
+            return false;
+        } finally {
+            dbConnectPromise = null;
+        }
+    })();
+
+    return dbConnectPromise;
 }
 
 const express = require('express');
@@ -55,6 +85,30 @@ const PORT = process.env.PORT || 3000;
 
 // Middleware
 app.use(express.json());
+
+let serverInitPromise = null;
+
+// Fast health check for Render (responds immediately before DB/state init finishes)
+app.get('/healthz', (req, res) => {
+    res.status(200).json({
+        ok: true,
+        stateLoaded,
+        dbConnected: Boolean(db),
+        activeGames: activeGames.size,
+        rssMB: Math.round(process.memoryUsage().rss / 1048576)
+    });
+});
+
+// Gate API routes (except /api/server-info and /api/admin/issues) until state restoration completes
+app.use('/api', async (req, res, next) => {
+    if (req.path === '/server-info' || req.path === '/admin/issues') {
+        return next();
+    }
+    if (!stateLoaded && serverInitPromise) {
+        await serverInitPromise;
+    }
+    next();
+});
 
 // Issue Reporting Endpoint
 app.post('/api/report-issue', async (req, res) => {
@@ -141,32 +195,6 @@ app.get('/api/admin/issues', (req, res) => {
     `);
 });
 
-// Admin Endpoint to view reported issues directly
-app.get('/api/admin/issues', (req, res) => {
-    res.setHeader('Content-Type', 'text/html');
-    const sheetUrl = process.env.GOOGLE_SHEET_UI_URL || '#';
-    res.send(`
-        <html>
-            <head>
-                <title>Admin - Issues</title>
-                <style>
-                    body { font-family: Arial, sans-serif; padding: 40px; text-align: center; }
-                    .btn { display: inline-block; padding: 10px 20px; background-color: #4CAF50; color: white; text-decoration: none; border-radius: 4px; font-weight: bold; }
-                    .btn:hover { background-color: #45a049; }
-                    p { font-size: 1.2em; color: #555; }
-                </style>
-            </head>
-            <body>
-                <h2>Tournament Issues Admin</h2>
-                <p>Issues are now tracked permanently in Google Sheets!</p>
-                <p>You can view them, sort them, and mark them as "Dealt With" directly in the spreadsheet.</p>
-                <br/>
-                <a href="${sheetUrl}" class="btn" target="_blank">Open Google Sheets Dashboard</a>
-            </body>
-        </html>
-    `);
-});
-
 // Redirect /index.html to / so browsers always navigate to the canonical root URL
 app.get('/index.html', (req, res) => {
     res.redirect(302, '/');
@@ -194,7 +222,9 @@ const tournament = new Tournament();
 
 const accountStore = new AccountStore({
     usersFilePath: path.join(__dirname, 'users.json'),
-    sessionsFilePath: path.join(__dirname, 'sessions.json')
+    sessionsFilePath: path.join(__dirname, 'sessions.json'),
+    legacyUsersFiles: [path.join(__dirname, '..', 'TAT-2', 'TAT-2', 'web', 'users.json')],
+    legacySessionsFiles: [path.join(__dirname, '..', 'TAT-2', 'TAT-2', 'web', 'sessions.json')]
 });
 
 tournament.onGameResultRecorded = async (humanResults) => {
@@ -374,6 +404,18 @@ let dbLoadFailed = false;
 let pendingSavePromise = Promise.resolve();
 let isShuttingDown = false;
 
+function cleanupAllActiveGames() {
+    for (const game of activeGames.values()) {
+        try {
+            game.isGameOver = true;
+            if (typeof game.cleanup === 'function') game.cleanup();
+        } catch (err) {
+            console.error(`[CLEANUP] Error cleaning up game ${game && game.gameId}:`, err.message);
+        }
+    }
+    activeGames.clear();
+}
+
 // Create backup of state file before saving new state
 function backupState() {
     try {
@@ -470,6 +512,10 @@ async function loadState() {
 
         // Restore Tournament
         const restoredTournament = Tournament.fromJSON(data.tournament);
+        // Destroy any existing engines before replacing players
+        tournament.getPlayers().forEach(p => {
+            if (typeof p.destroyEngine === 'function') p.destroyEngine();
+        });
         // Copy properties to singleton
         tournament.players = restoredTournament.players;
         tournament.isRunning = restoredTournament.isRunning;
@@ -506,7 +552,7 @@ async function loadState() {
         }
 
         // Restore Active Games
-        activeGames.clear();
+        cleanupAllActiveGames();
         if (data.activeGames) {
             for (const gameData of data.activeGames) {
                 const handleGameEnd = (result) => {
@@ -869,9 +915,18 @@ async function gracefulShutdown(signal) {
     }
 
     try {
+        cleanupAllActiveGames();
+    } catch (err) {
+        console.error('[SHUTDOWN] Error cleaning up active games:', err);
+    }
+
+    try {
         tournament.getPlayers().forEach(p => {
             if (typeof p.destroyEngine === 'function') p.destroyEngine();
         });
+        if (typeof ComputerPlayer.shutdownSharedEngine === 'function') {
+            ComputerPlayer.shutdownSharedEngine();
+        }
     } catch (err) {
         console.error('[SHUTDOWN] Error destroying engines:', err);
     }
@@ -898,8 +953,9 @@ process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 // ================= User Authentication & Management =================
 
 app.post('/api/signup', async (req, res) => {
+    if (!db && mongoUri) await ensureDBConnected();
     const { username, password, browserId } = req.body || {};
-    const result = await accountStore.signup(username, password);
+    const result = await accountStore.signup(username, password, browserId);
     if (!result.success) {
         return res.status(400).json({ error: result.error });
     }
@@ -913,8 +969,9 @@ app.post('/api/signup', async (req, res) => {
 });
 
 app.post('/api/login', async (req, res) => {
+    if (!db && mongoUri) await ensureDBConnected();
     const { username, password, browserId } = req.body || {};
-    const result = await accountStore.login(username, password);
+    const result = await accountStore.login(username, password, browserId);
     if (!result.success) {
         return res.status(result.status || 401).json({ error: result.error });
     }
@@ -944,22 +1001,41 @@ app.post('/api/logout', async (req, res) => {
 });
 
 app.get('/api/me', async (req, res) => {
+    if (!db && mongoUri) await ensureDBConnected();
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
         return res.status(401).json({ error: 'Not authenticated' });
     }
     const token = authHeader.split(' ')[1];
-    const userDoc = await accountStore.getSessionUser(token);
-    if (!userDoc) {
-        return res.status(401).json({ error: 'Session expired or invalid' });
-    }
-    const stats = AccountStore.formatPublicStats(userDoc);
-    res.json({
-        success: true,
-        username: userDoc.username,
-        elo: userDoc.elo,
-        stats
+    const claimedUsername = req.headers['x-auth-username'] || null;
+    const browserId = req.headers['x-browser-id'] || null;
+    const browserOwnerPlayer = browserId ? tournament.getPlayerByBrowserId(browserId) : null;
+    const tournamentBrowserOwner = (browserOwnerPlayer && !browserOwnerPlayer.isComputerPlayer())
+        ? browserOwnerPlayer.getName()
+        : null;
+
+    const session = await accountStore.resolveSession(token, {
+        username: claimedUsername,
+        browserId,
+        tournamentBrowserOwner
     });
+    if (session.user) {
+        const stats = AccountStore.formatPublicStats(session.user);
+        return res.json({
+            success: true,
+            username: session.user.username,
+            elo: session.user.elo,
+            stats,
+            ...(session.renewed && session.token ? { token: session.token, renewed: true } : {})
+        });
+    }
+    if (session.revoked) {
+        return res.status(401).json({ error: 'You have been logged out. Please log in again.', revoked: true });
+    }
+    if (session.dbUnavailable || (mongoUri && !db)) {
+        return res.status(503).json({ error: 'Account service reconnecting. Please try again shortly.', temporaryError: true });
+    }
+    return res.status(401).json({ error: 'Please sign in once to refresh your permanent session.', sessionNeedsRefresh: true });
 });
 
 app.get('/api/leaderboard', async (req, res) => {
@@ -977,14 +1053,41 @@ app.post('/api/register', async (req, res) => {
 
     let initialElo = null;
     let sessionUser = null;
+    let renewedAuthPayload = null;
 
     if (!isComputer) {
         const authHeader = req.headers.authorization;
         if (authHeader && authHeader.startsWith('Bearer ')) {
+            if (!db && mongoUri) await ensureDBConnected();
             const token = authHeader.split(' ')[1];
-            sessionUser = await accountStore.getSessionUser(token);
-            if (!sessionUser) {
-                return res.status(401).json({ error: 'Session expired or invalid. Please log out and log in again.' });
+            const effectiveBrowserId = browserId || req.headers['x-browser-id'] || null;
+            const claimedUsername = req.headers['x-auth-username'] || name || null;
+            const browserOwnerPlayer = effectiveBrowserId ? tournament.getPlayerByBrowserId(effectiveBrowserId) : null;
+            const tournamentBrowserOwner = (browserOwnerPlayer && !browserOwnerPlayer.isComputerPlayer())
+                ? browserOwnerPlayer.getName()
+                : null;
+
+            const session = await accountStore.resolveSession(token, {
+                username: claimedUsername,
+                browserId: effectiveBrowserId,
+                tournamentBrowserOwner
+            });
+            if (session.user) {
+                sessionUser = session.user;
+                if (session.renewed && session.token) {
+                    renewedAuthPayload = {
+                        token: session.token,
+                        username: session.user.username,
+                        elo: session.user.elo,
+                        stats: AccountStore.formatPublicStats(session.user)
+                    };
+                }
+            } else if (session.revoked) {
+                return res.status(401).json({ error: 'You have been logged out. Please log in again.', revoked: true });
+            } else if (session.dbUnavailable || (mongoUri && !db)) {
+                return res.status(503).json({ error: 'Account service temporarily reconnecting. Please try again in a moment.', temporaryError: true });
+            } else {
+                return res.status(401).json({ error: 'Please sign in once to refresh your permanent session.', sessionNeedsRefresh: true });
             }
         }
 
@@ -1033,7 +1136,7 @@ app.post('/api/register', async (req, res) => {
     if (existing) {
         if (sessionUser && existing.getName().toLowerCase() === sessionUser.username.toLowerCase()) {
             if (initialElo !== null) existing.setElo(initialElo);
-            return res.json({ success: true, message: 'Re-synced with existing tournament registration', name: existing.getName() });
+            return res.json({ success: true, message: 'Re-synced with existing tournament registration', name: existing.getName(), ...(renewedAuthPayload || {}) });
         }
         return res.status(400).json({
             error: `The name "${existing.getName()}" is already registered in this tournament. Please choose a different name.`,
@@ -1049,7 +1152,7 @@ app.post('/api/register', async (req, res) => {
     tournament.registerPlayer(name, isComputer || false, level !== undefined ? level : null, browserId || null, clientIP, initialElo);
     saveState({ force: true });
     console.log(`Player registered: ${name} from IP: ${clientIP}`);
-    res.json({ success: true, message: 'Player registered', name: name });
+    res.json({ success: true, message: 'Player registered', name: name, ...(renewedAuthPayload || {}) });
 });
 
 // Reset tournament
@@ -1057,8 +1160,8 @@ app.post('/api/reset', (req, res) => {
     // Log who is resetting
     console.log(`[RESET] Request from IP: ${req.ip}, User-Agent: ${req.get('User-Agent')}`);
 
+    cleanupAllActiveGames();
     tournament.reset();
-    activeGames.clear();
     gameOffers.length = 0;
 
 
@@ -1104,10 +1207,12 @@ app.post('/api/clear-scores', (req, res) => {
     tournament.isRunning = false;
     tournament.gamesCompleted = 0;
     tournament.resultsRecorded = false;
-    activeGames.clear();
+    cleanupAllActiveGames();
+    players.forEach(player => player.setBusy(false));
 
     if (tournamentMonitorInterval) { clearInterval(tournamentMonitorInterval); tournamentMonitorInterval = null; }
     if (autoMatchmakingInterval) { clearInterval(autoMatchmakingInterval); autoMatchmakingInterval = null; }
+    if (timeoutMonitorInterval) { clearInterval(timeoutMonitorInterval); timeoutMonitorInterval = null; }
 
     saveState({ force: true });
     console.log('Scores cleared via API, players kept');
@@ -1683,16 +1788,6 @@ app.get('/api/games', (req, res) => {
     res.json({ games });
 });
 
-// Global Error Handlers to prevent server crash
-process.on('uncaughtException', (err) => {
-    console.error('CRITICAL: Uncaught Exception:', err);
-    // Keep server alive if possible, or restart logic could go here
-});
-
-process.on('unhandledRejection', (reason, promise) => {
-    console.error('CRITICAL: Unhandled Rejection at:', promise, 'reason:', reason);
-});
-
 // Helper to parse time control inputs
 function parseTimeControl(input, inputIncrement = 0) {
     if (typeof input === 'string') {
@@ -1713,46 +1808,53 @@ function parseTimeControl(input, inputIncrement = 0) {
 }
 
 
-// Start server on 0.0.0.0 for LAN access
-async function startServer() {
-    if (typeof connectDB === 'function') await connectDB();
-    await accountStore.init(db);
-    if (typeof loadState === 'function') await loadState();
-    stateLoaded = true;
-    if (saveStateInterval) clearInterval(saveStateInterval);
-    saveStateInterval = setInterval(saveState, 5000);
-    restartMonitorsOnLoad();
-
+// Start server on 0.0.0.0 immediately so Render health checks pass without waiting on DB/state restore
+function startServer() {
     app.listen(PORT, '0.0.0.0', () => {
-    console.log(`\n╔══════════════════════════════════════════════════════════════╗`);
-    console.log(`║           Chess Tournament Server Started!                   ║`);
-    console.log(`╚══════════════════════════════════════════════════════════════╝`);
-    console.log(`\nLocal:    http://localhost:${PORT}`);
+        console.log(`\n╔══════════════════════════════════════════════════════════════╗`);
+        console.log(`║           Chess Tournament Server Started!                   ║`);
+        console.log(`╚══════════════════════════════════════════════════════════════╝`);
+        console.log(`\nLocal:    http://localhost:${PORT}`);
 
-    // Get and display LAN IP addresses
-    const os = require('os');
-    const networkInterfaces = os.networkInterfaces();
-    const lanIPs = [];
+        // Get and display LAN IP addresses
+        const os = require('os');
+        const networkInterfaces = os.networkInterfaces();
+        const lanIPs = [];
 
-    for (const interfaceName in networkInterfaces) {
-        for (const iface of networkInterfaces[interfaceName]) {
-            // Skip internal (loopback) and non-IPv4 addresses
-            if (iface.family === 'IPv4' && !iface.internal) {
-                lanIPs.push(iface.address);
+        for (const interfaceName in networkInterfaces) {
+            for (const iface of networkInterfaces[interfaceName]) {
+                // Skip internal (loopback) and non-IPv4 addresses
+                if (iface.family === 'IPv4' && !iface.internal) {
+                    lanIPs.push(iface.address);
+                }
             }
         }
-    }
 
-    if (lanIPs.length > 0) {
-        console.log(`\nLAN Access (for other devices on same WiFi):`);
-        lanIPs.forEach(ip => {
-            console.log(`          http://${ip}:${PORT}`);
-        });
-        console.log(`\nShare these URLs with other players!`);
-    }
+        if (lanIPs.length > 0) {
+            console.log(`\nLAN Access (for other devices on same WiFi):`);
+            lanIPs.forEach(ip => {
+                console.log(`          http://${ip}:${PORT}`);
+            });
+            console.log(`\nShare these URLs with other players!`);
+        }
 
-    console.log(`\n────────────────────────────────────────────────────────────────`);
-});
+        console.log(`\n────────────────────────────────────────────────────────────────`);
+    });
+
+    serverInitPromise = (async () => {
+        try {
+            if (typeof connectDB === 'function') await connectDB();
+            await accountStore.init(db);
+            if (typeof loadState === 'function') await loadState();
+        } catch (err) {
+            console.error('[STARTUP] Init error:', err);
+        } finally {
+            stateLoaded = true;
+            if (saveStateInterval) clearInterval(saveStateInterval);
+            saveStateInterval = setInterval(saveState, 5000);
+            restartMonitorsOnLoad();
+        }
+    })();
 }
 startServer();
 

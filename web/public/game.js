@@ -489,11 +489,27 @@ function initBoard() {
 
             square.addEventListener('touchstart', (e) => {
                 e.preventDefault();
+                if (!gameState || gameState.isGameOver) return;
+                if (isViewingHistory()) {
+                    navigateToEnd();
+                    return;
+                }
                 if (!isViewerParticipant()) return;
 
                 // Check if there's a piece to potentially drag
                 const piece = gameState.board[x][y];
                 const amIWhite = isViewerWhite();
+
+                // Tapping own rook with king selected = castle
+                if (selectedSquare && piece && piece.isWhite === amIWhite) {
+                    const castle = resolveCastleTarget(selectedSquare.x, selectedSquare.y, x, y);
+                    if (castle) {
+                        const sx = selectedSquare.x, sy = selectedSquare.y;
+                        clearSelection();
+                        makeMove(sx, sy, castle.x, castle.y);
+                        return;
+                    }
+                }
 
                 if (piece && piece.isWhite === amIWhite) {
                     // Start drag mode immediately
@@ -606,6 +622,11 @@ function initBoard() {
                 }
             }, { passive: false });
 
+            square.addEventListener('touchcancel', () => {
+                resetDragState();
+                clearSelection();
+            });
+
             square.addEventListener('dragover', handleDragOver);
             square.addEventListener('dragenter', handleDragEnter);
             square.addEventListener('dragleave', handleDragLeave);
@@ -648,7 +669,9 @@ function updateBoard(forceRefresh = false) {
     if (gameState.moveHistory && gameState.moveHistory.length > 0) {
         lastMove = gameState.moveHistory[gameState.moveHistory.length - 1];
     }
-    const lastMoveHash = lastMove ? `${lastMove.startX},${lastMove.startY},${lastMove.endX},${lastMove.endY}` : null;
+    const lastMoveHash = lastMove
+        ? (lastMove.drop ? `drop:${lastMove.x},${lastMove.y}` : `${lastMove.startX},${lastMove.startY},${lastMove.endX},${lastMove.endY}`)
+        : null;
     const validMovesHash = validMoves.map(m => `${m.x},${m.y}`).join(';');
 
     // Iterate through all squares and update only what changed
@@ -665,8 +688,10 @@ function updateBoard(forceRefresh = false) {
 
             // Check if this square is part of last move (for highlighting)
             const isLastMoveSquare = lastMove && (
-                (x === lastMove.startX && y === lastMove.startY) ||
-                (x === lastMove.endX && y === lastMove.endY)
+                lastMove.drop
+                    ? (x === lastMove.x && y === lastMove.y)
+                    : ((x === lastMove.startX && y === lastMove.startY) ||
+                       (x === lastMove.endX && y === lastMove.endY))
             );
 
             // Check if this square has a valid move indicator
@@ -681,20 +706,25 @@ function updateBoard(forceRefresh = false) {
                     const src = `pieces/${color}-${piece.type}.png`;
                     const alt = `${color} ${piece.type}`;
 
-                    if (existingPieces.length > 0) {
-                        // Recycle the first existing piece element
+                    // Only recycle a piece element if it was created for live play (has dragstart listener)
+                    if (!forceRefresh && existingPieces.length > 0 && existingPieces[0].dataset.livePiece === 'true') {
                         const pieceImg = existingPieces[0];
-                        if (pieceImg.src !== src) pieceImg.src = src;
+                        if (pieceImg.getAttribute('src') !== src) pieceImg.src = src;
                         if (pieceImg.alt !== alt) pieceImg.alt = alt;
+                        pieceImg.draggable = true;
                         
                         // Remove any accidental duplicates
                         for (let i = 1; i < existingPieces.length; i++) {
                             existingPieces[i].remove();
                         }
                     } else {
+                        // Remove any historical or stale piece elements before creating a fresh live piece
+                        existingPieces.forEach(p => p.remove());
+
                         // Create a new piece element
                         const pieceImg = document.createElement('img');
                         pieceImg.className = 'piece';
+                        pieceImg.dataset.livePiece = 'true';
                         pieceImg.src = src;
                         pieceImg.alt = alt;
                         pieceImg.draggable = true;
@@ -925,6 +955,15 @@ function renderBoard() {
             chessboard.appendChild(square);
         }
     }
+}
+
+// If the user targets their own rook while a king is selected, map it to the castling destination
+function resolveCastleTarget(fromX, fromY, x, y) {
+    const mover = gameState.board[fromX][fromY];
+    const target = gameState.board[x][y];
+    if (!mover || mover.type !== 'king' || !target || target.type !== 'rook' || target.isWhite !== mover.isWhite || y !== fromY) return null;
+    const targetX = x > fromX ? 6 : 2;
+    return validMoves.some(m => m.x === targetX && m.y === y) ? { x: targetX, y } : null;
 }
 
 // Handle square click
@@ -1238,6 +1277,19 @@ function handleDragLeave(e) {
     }
 }
 
+// Fully reset any drag state (mouse or touch) so the board can never get stuck
+function resetDragState() {
+    document.querySelectorAll('.square').forEach(sq => sq.classList.remove('dragging', 'drag-over'));
+    document.body.classList.remove('is-dragging');
+    if (touchDragState) {
+        if (touchDragState.ghostEl) touchDragState.ghostEl.remove();
+        if (touchDragState.pieceEl) touchDragState.pieceEl.style.opacity = '1';
+        touchDragState = null;
+    }
+}
+document.addEventListener('dragend', resetDragState);
+document.addEventListener('drop', () => document.body.classList.remove('is-dragging'));
+
 function handleDragEnd(e) {
     // Clean up all drag states
     document.querySelectorAll('.square').forEach(sq => {
@@ -1278,8 +1330,11 @@ async function handleDrop(e, x, y) {
         }
     }
 
+    let dropX = x, dropY = y;
+    const castle = resolveCastleTarget(start.x, start.y, x, y);
+    if (castle) { dropX = castle.x; dropY = castle.y; }
     clearSelection();
-    await makeMove(start.x, start.y, x, y);
+    await makeMove(start.x, start.y, dropX, dropY);
 }
 
 // Make a move
@@ -1306,10 +1361,13 @@ async function makeMove(startX, startY, endX, endY, promotionPiece = 'queen') {
                 handleGameOver();
             }
         } else {
-            showMessage(result.message || 'Invalid move', 'error');
+            showMessage(result.message || result.error || 'Invalid move', 'error');
+            clearSelection();
+            await updateGameState();
         }
     } catch (error) {
         showMessage('Error making move', 'error');
+        clearSelection();
     }
 }
 
@@ -1822,7 +1880,11 @@ function updateBoardOrientation() {
 flipBtn.addEventListener('click', () => {
     isFlipped = !isFlipped;
     reorderSquaresForFlip();
-    updateBoard();
+    if (isViewingHistory()) {
+        renderHistoricalBoard(historyViewIndex);
+    } else {
+        updateBoard();
+    }
     updateBoardOrientation();
     updateMobilePlayerBars();
 });
@@ -2350,7 +2412,11 @@ if (mobileFlipBtn) {
     mobileFlipBtn.addEventListener('click', () => {
         isFlipped = !isFlipped;
         reorderSquaresForFlip();
-        updateBoard();
+        if (isViewingHistory()) {
+            renderHistoricalBoard(historyViewIndex);
+        } else {
+            updateBoard();
+        }
         updateBoardOrientation();
         updateMobilePlayerBars();
     });
@@ -2408,6 +2474,9 @@ function isViewingHistory() {
 // Update the move counter display and button states
 function updateNavigationUI() {
     const totalMoves = gameState?.moveHistory?.length || 0;
+    if (historyViewIndex >= totalMoves) {
+        historyViewIndex = -1;
+    }
     const currentView = historyViewIndex < 0 ? totalMoves : historyViewIndex;
 
     console.log(`[NAV] updateNavigationUI: historyViewIndex=${historyViewIndex}, totalMoves=${totalMoves}, currentView=${currentView}`);
@@ -2460,18 +2529,19 @@ function renderHistoricalBoard(moveIndex) {
             const square = document.getElementById(`square-${x}-${y}`);
             if (!square) continue;
 
-            // Clear existing piece
-            const existingPiece = square.querySelector('.piece');
-            if (existingPiece) existingPiece.remove();
+            // Clear existing piece(s)
+            square.querySelectorAll('.piece').forEach(p => p.remove());
 
-            // Remove valid move indicators
-            const existingIndicator = square.querySelector('.valid-move-indicator');
-            if (existingIndicator) existingIndicator.remove();
+            // Remove live-mode overlays/indicators
+            square.querySelectorAll('.valid-move-marker, .valid-move-indicator, .cooldown-progress').forEach(el => el.remove());
+            square.classList.remove('valid-move', 'selected', 'cooldown', 'drag-over');
 
             // Update last-move highlight
             const isLastMoveSquare = lastMove && (
-                (x === lastMove.startX && y === lastMove.startY) ||
-                (x === lastMove.endX && y === lastMove.endY)
+                lastMove.drop
+                    ? (x === lastMove.x && y === lastMove.y)
+                    : ((x === lastMove.startX && y === lastMove.startY) ||
+                       (x === lastMove.endX && y === lastMove.endY))
             );
             square.classList.toggle('last-move', isLastMoveSquare);
 
@@ -2615,20 +2685,18 @@ function applyMoveToBoard(board, move) {
         // Place pieces at destinations
         board[move.endX][rank] = king;
         board[rookToX][rank] = rook;
-    } else if (move.enPassant) {
-        // Handle en passant
-        const piece = board[move.startX][move.startY];
-        board[move.startX][move.startY] = null;
-        board[move.endX][move.endY] = piece;
-        // Remove captured pawn (same file as destination, same rank as start)
-        board[move.endX][move.startY] = null;
     } else if (move.atomic) {
-        // Handle atomic moves (captures cause explosions)
+        // Handle atomic moves (captures cause explosions, including atomic en passant)
         const piece = board[move.startX][move.startY];
         const targetPiece = board[move.endX][move.endY];
         board[move.startX][move.startY] = null;
 
-        if (targetPiece) {
+        if (move.enPassant) {
+            // Remove en passant captured pawn (same file as destination, same rank as start)
+            board[move.endX][move.startY] = null;
+        }
+
+        if (targetPiece || move.enPassant) {
             // Capture occurred — explosion!
             // Remove the capturing piece (it explodes too)
             board[move.endX][move.endY] = null;
@@ -2651,6 +2719,13 @@ function applyMoveToBoard(board, move) {
             // Non-capture atomic move — just move the piece normally
             board[move.endX][move.endY] = piece;
         }
+    } else if (move.enPassant) {
+        // Handle en passant
+        const piece = board[move.startX][move.startY];
+        board[move.startX][move.startY] = null;
+        board[move.endX][move.endY] = piece;
+        // Remove captured pawn (same file as destination, same rank as start)
+        board[move.endX][move.startY] = null;
     } else {
         // Normal move
         const piece = board[move.startX][move.startY];
